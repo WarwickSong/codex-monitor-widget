@@ -1,14 +1,20 @@
 """PySide6 悬浮条：折叠为胶囊小条（发光点+数字+迷你进度），悬停展开玻璃面板。"""
 from __future__ import annotations
 
+import ctypes
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QEasingCurve, Qt, QTimer, QUrl, QVariantAnimation, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPainter, QRadialGradient
+from PySide6.QtCore import (
+    QEasingCurve, QPoint, QPointF, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+)
+from PySide6.QtGui import (
+    QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QRadialGradient,
+)
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-    QMenu, QProgressBar, QVBoxLayout, QWidget,
+    QMenu, QProgressBar, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from config import (
@@ -25,6 +31,7 @@ TEXT_MUTED = "#9a9aa2"
 TEXT_FAINT = "#70707a"
 HAIRLINE = "rgba(255,255,255,0.08)"
 CARD_BG = "rgba(255,255,255,0.055)"
+APP_ICON = Path(__file__).resolve().parent / "assets" / "icon.ico"
 
 SHELL_QSS = f"""
 #shell {{ background: rgba(16,16,22,0.90); border-radius: 16px;
@@ -101,6 +108,83 @@ class StatusDot(QWidget):
         p.drawEllipse(6, 6, 6, 6)
 
 
+class PinButton(QWidget):
+    """图钉开关：置顶时点亮为强调色，未置顶为弱灰。"""
+
+    toggled = Signal(bool)
+
+    def __init__(self, pinned: bool = True) -> None:
+        super().__init__()
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.PointingHandCursor)
+        self._pinned = pinned
+        self._hover = False
+        self._pressed = False
+        self._sync_tooltip()
+
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def set_pinned(self, pinned: bool) -> None:
+        """外部同步状态（不发 toggled，避免回环）。"""
+        self._pinned = pinned
+        self._sync_tooltip()
+        self.update()
+
+    def _sync_tooltip(self) -> None:
+        self.setToolTip("取消置顶" if self._pinned else "窗口置顶")
+
+    def enterEvent(self, event) -> None:
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hover = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            event.accept()  # 阻止冒泡到悬浮条（否则会打开用量页）
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            if self.rect().contains(event.position().toPoint()):
+                self._pinned = not self._pinned
+                self._sync_tooltip()
+                self.update()
+                self.toggled.emit(self._pinned)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        color = QColor(COLOR_GREEN if self._pinned else TEXT_FAINT)
+        if self._hover:
+            color = _lighter(color.name())
+        if self._hover or self._pinned:
+            bg = QColor(COLOR_GREEN if self._pinned else "#ffffff")
+            bg.setAlpha(28 if self._pinned else 18)
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(QRectF(0.5, 0.5, 17.0, 17.0), 6.0, 6.0)
+        # 钉帽 + 钉颈 + 钉针
+        p.setPen(Qt.NoPen)
+        p.setBrush(color)
+        p.drawRoundedRect(QRectF(4.5, 3.0, 9.0, 5.0), 1.6, 1.6)
+        p.drawRoundedRect(QRectF(7.5, 7.5, 3.0, 2.5), 1.0, 1.0)
+        pen = QPen(color, 1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(9.0, 9.5), QPointF(9.0, 14.0))
+
+
 def _fmt_countdown(resets_ts) -> str:
     if not resets_ts:
         return "重置时间未知"
@@ -116,7 +200,11 @@ class QuotaWidget(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self._pinned = bool(load_settings().get("pinned", True))
+        flags = Qt.FramelessWindowHint | Qt.Tool
+        if self._pinned:
+            flags |= Qt.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self._snapshot: Optional[UsageSnapshot] = None
         self._forecast: Optional[Forecast] = None
@@ -126,6 +214,7 @@ class QuotaWidget(QWidget):
         self._dragging = False
         self.refresh_callback = None  # main 注入：立即刷新
         self._build_ui()
+        self._build_tray()
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(EXPAND_MS)
         self._anim.setEasingCurve(QEasingCurve.OutCubic)
@@ -167,10 +256,13 @@ class QuotaWidget(QWidget):
         self.mini.setRange(0, 100)
         self.mini.setFixedWidth(36)
         self.bar_days = QLabel("", objectName="bar_days")
+        self.pin = PinButton(self._pinned)
+        self.pin.toggled.connect(self._set_pinned)
         row.addWidget(self.dot, 0, Qt.AlignVCenter)
         row.addWidget(self.bar_pct, 0, Qt.AlignVCenter)
         row.addWidget(self.mini, 0, Qt.AlignVCenter)
         row.addWidget(self.bar_days, 0, Qt.AlignVCenter)
+        row.addWidget(self.pin, 0, Qt.AlignVCenter)
         lay.addWidget(self.bar_row)
 
         # —— 展开面板 ——
@@ -244,18 +336,95 @@ class QuotaWidget(QWidget):
     def _bar_width(self) -> int:
         return max(112, self.bar_row.sizeHint().width() + 26)
 
+    # ---- 托盘 ----
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(QIcon(str(APP_ICON)), self)
+        self.tray.setToolTip("Codex Quota Widget")
+        self.tray.activated.connect(self._on_tray_activated)
+        m = QMenu()
+        m.setStyleSheet(SHELL_QSS)
+        self.tray_show = m.addAction("显示悬浮条")
+        self.tray_show.setCheckable(True)
+        self.tray_show.setChecked(True)
+        self.tray_show.toggled.connect(self._set_visible)
+        self.tray_pin = m.addAction("窗口置顶")
+        self.tray_pin.setCheckable(True)
+        self.tray_pin.setChecked(self._pinned)
+        self.tray_pin.toggled.connect(self._set_pinned)
+        m.addAction("立即刷新", self._refresh)
+        m.addAction("打开用量页", lambda: QDesktopServices.openUrl(QUrl(USAGE_PAGE)))
+        m.addSeparator()
+        m.addAction("退出", QApplication.quit)
+        m.aboutToShow.connect(self._sync_tray_menu)
+        self.tray_menu = m
+        self.tray.setContextMenu(m)
+        self.tray.show()
+
+    def _sync_tray_menu(self) -> None:
+        for act, value in ((self.tray_show, self.isVisible()),
+                           (self.tray_pin, self._pinned)):
+            act.blockSignals(True)
+            act.setChecked(value)
+            act.blockSignals(False)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._set_visible(True)
+
+    def _set_visible(self, visible: bool) -> None:
+        if visible:
+            self.show()
+            self.raise_()
+            self._apply_pin()
+        else:
+            self.hide()
+
+    def _refresh(self) -> None:
+        if self.refresh_callback:
+            self.refresh_callback()
+
     # ---- 位置与生命周期 ----
+    def _clamp_pos(self, pos: QPoint) -> QPoint:
+        """把左上角限制在当前屏幕可用区域内，避免拖出屏幕后“消失”。"""
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        g = screen.availableGeometry()
+        x = min(max(pos.x(), g.left()), max(g.left(), g.right() - self.width() + 1))
+        y = min(max(pos.y(), g.top()), max(g.top(), g.bottom() - self.height() + 1))
+        return QPoint(x, y)
+
     def _restore_pos(self) -> None:
         pos = load_settings().get("pos")
         if isinstance(pos, list) and len(pos) == 2:
-            self.move(int(pos[0]), int(pos[1]))
+            self.move(self._clamp_pos(QPoint(int(pos[0]), int(pos[1]))))
         else:
             g = QApplication.primaryScreen().availableGeometry()
             self.move(g.right() - 160, g.bottom() - 80)
 
     def closeEvent(self, event) -> None:
-        save_settings({"pos": [self.x(), self.y()]})
+        settings = load_settings()
+        settings["pos"] = [self.x(), self.y()]
+        save_settings(settings)
         super().closeEvent(event)
+
+    # ---- 置顶开关 ----
+    def _set_pinned(self, pinned: bool) -> None:
+        if pinned == self._pinned:
+            return
+        self._pinned = pinned
+        self.pin.set_pinned(pinned)
+        self._apply_pin()
+        settings = load_settings()
+        settings["pinned"] = pinned
+        save_settings(settings)
+
+    def _apply_pin(self) -> None:
+        """用原生 API 切换 Z 序，避免 setWindowFlag 重新 show 造成闪动。"""
+        ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(int(self.winId())),
+            ctypes.c_void_p(-1 if self._pinned else -2),  # TOPMOST / NOTOPMOST
+            0, 0, 0, 0,
+            0x0001 | 0x0002 | 0x0010,  # NOSIZE | NOMOVE | NOACTIVATE
+        )
 
     # ---- 展开 / 收起 ----
     def enterEvent(self, event) -> None:
@@ -311,7 +480,7 @@ class QuotaWidget(QWidget):
         if self._dragging or delta.manhattanLength() > 4:
             self._dragging = True
             self._anim.stop()
-            self.move(origin + delta)
+            self.move(self._clamp_pos(origin + delta))
 
     def mouseReleaseEvent(self, e) -> None:
         if e.button() == Qt.LeftButton and not self._dragging:
@@ -324,7 +493,12 @@ class QuotaWidget(QWidget):
         m.setStyleSheet(SHELL_QSS)
         if self.refresh_callback:
             m.addAction("立即刷新", self.refresh_callback)
+        pin_action = m.addAction("窗口置顶")
+        pin_action.setCheckable(True)
+        pin_action.setChecked(self._pinned)
+        pin_action.toggled.connect(self._set_pinned)
         m.addAction("打开用量页", lambda: QDesktopServices.openUrl(QUrl(USAGE_PAGE)))
+        m.addAction("收起到托盘", lambda: self._set_visible(False))
         m.addSeparator()
         m.addAction("退出", QApplication.quit)
         m.exec(e.globalPos())
