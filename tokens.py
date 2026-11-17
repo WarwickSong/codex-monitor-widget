@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -11,6 +12,7 @@ from typing import Optional
 from config import CODEX_DIR
 
 SESSIONS_DIR = CODEX_DIR / "sessions"
+RECENT_RETENTION_SEC = 2 * 3600  # 吞吐统计只保留最近 2 小时事件
 
 # rollout-<ts>-<会话id>[_<续聊id>].jsonl：续聊文件的累计值包含前史，按首个 uuid 去重
 _CONV_RE = re.compile(r"rollout-[\dT:-]+-([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl$")
@@ -27,10 +29,22 @@ class SessionTokens:
     input_t: int = 0              # 非缓存输入（含 cache_write）
     cached_t: int = 0             # 缓存命中输入
     output_t: int = 0             # 输出（含 reasoning）
+    thread_id: Optional[str] = None
+    parent_id: Optional[str] = None
+    token_recs: list = field(default_factory=list)   # (ts, turn_id, output_tokens)
+    model_items: list = field(default_factory=list)  # (end_ts, turn_id, 秒)
 
     @property
     def total(self) -> int:
         return self.input_t + self.cached_t + self.output_t
+
+
+def _evt_ts(evt: dict) -> Optional[float]:
+    try:
+        return datetime.fromisoformat(
+            evt["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def _parse_count_line(line: str):
@@ -57,12 +71,65 @@ def _parse_count_line(line: str):
         return None
 
 
-def session_totals(path: Path) -> Optional[SessionTokens]:
-    """一个 rollout 文件 → 会话 token 汇总（取首末 token_count 事件）。"""
+def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]:
+    """一个 rollout 文件 → 会话汇总 + 近期逐次输出与模型生成时长。"""
     first = last = None
+    thread_id = parent_id = None
+    token_recs: list = []
+    model_items: list = []
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
+                if '"session_meta"' in line:
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if evt.get("type") != "session_meta":
+                        continue
+                    pay = evt.get("payload") or {}
+                    thread_id = pay.get("id") or thread_id
+                    parent_id = pay.get("parent_thread_id") or parent_id
+                    src = pay.get("source")
+                    if isinstance(src, dict):
+                        spawn = (src.get("subagent") or {}).get("thread_spawn") or {}
+                        parent_id = parent_id or spawn.get("parent_thread_id")
+                    continue
+                if '"token_usage_record"' in line:
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if evt.get("type") != "token_usage_record":
+                        continue
+                    ts = _evt_ts(evt)
+                    if ts is None or ts < since_ts:
+                        continue
+                    pay = evt.get("payload") or {}
+                    usage = pay.get("usage") or {}
+                    token_recs.append(
+                        (ts, pay.get("turn_id") or "", int(usage.get("output_tokens", 0))))
+                    thread_id = thread_id or pay.get("thread_id")
+                    continue
+                if '"item_completed"' in line:
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    pay = evt.get("payload") or {}
+                    if pay.get("type") != "item_completed":
+                        continue
+                    if (pay.get("item") or {}).get("type") not in ("Reasoning", "AgentMessage"):
+                        continue
+                    started, done = pay.get("started_at_ms"), pay.get("completed_at_ms")
+                    if not (started and done and done > started):
+                        continue
+                    end_ts = done / 1000.0
+                    if end_ts < since_ts:
+                        continue
+                    model_items.append(
+                        (end_ts, pay.get("turn_id") or "", (done - started) / 1000.0))
+                    continue
                 parsed = _parse_count_line(line)
                 if parsed is None:
                     continue
@@ -82,6 +149,10 @@ def session_totals(path: Path) -> Optional[SessionTokens]:
         input_t=int(inp),
         cached_t=int(total.get("cached_input_tokens", 0)),
         output_t=int(total.get("output_tokens", 0)),
+        thread_id=thread_id,
+        parent_id=parent_id,
+        token_recs=token_recs,
+        model_items=model_items,
     )
 
 
@@ -89,6 +160,7 @@ def refresh(sessions_dir: Path = SESSIONS_DIR) -> list[SessionTokens]:
     """增量扫描目录，返回会话汇总（mtime 缓存 + 续聊链去重，取链上最新文件）。"""
     if not sessions_dir.exists():
         return []
+    since_ts = time.time() - RECENT_RETENTION_SEC
     per_conv: dict[str, SessionTokens] = {}
     live_paths = set()
     for path in sessions_dir.rglob("rollout-*.jsonl"):
@@ -103,7 +175,7 @@ def refresh(sessions_dir: Path = SESSIONS_DIR) -> list[SessionTokens]:
         if cached and (cached[0], cached[1]) == sig:
             sess = cached[2]
         else:
-            sess = session_totals(path)
+            sess = session_totals(path, since_ts)
             _CACHE[key] = (*sig, sess)
         if sess is None:
             continue
@@ -131,6 +203,58 @@ def window_usage(sessions: list[SessionTokens], window_start_ts: float):
 def cache_hit_rate(in_: int, cached: int) -> Optional[float]:
     denom = in_ + cached
     return cached / denom if denom else None
+
+
+def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
+                    now: Optional[float] = None) -> dict:
+    """近 N 分钟的推理吞吐：按根对话汇总输出 token ÷ 模型生成时长，再对对话取平均。
+
+    子代理线程归入其父对话；分母只含 Reasoning/AgentMessage 的生成时长，
+    不含工具执行、请求等待和挂机时间。
+    """
+    now = time.time() if now is None else now
+    cut = now - window_min * 60
+    parent = {s.thread_id: s.parent_id for s in sessions if s.thread_id}
+
+    def root(thread: Optional[str]) -> Optional[str]:
+        seen = set()
+        while thread and parent.get(thread) and thread not in seen:
+            seen.add(thread)
+            thread = parent[thread]
+        return thread
+
+    turns: dict[tuple, list] = {}  # (thread, turn) -> [输出 token, 生成秒数]
+    for s in sessions:
+        for ts, turn_id, out in s.token_recs:
+            if ts < cut:
+                continue
+            d = turns.setdefault((s.thread_id, turn_id), [0, 0.0])
+            d[0] += out
+        for end_ts, turn_id, secs in s.model_items:
+            if end_ts < cut:
+                continue
+            d = turns.setdefault((s.thread_id, turn_id), [0, 0.0])
+            d[1] += secs
+
+    convs: dict[str, list] = {}  # 根对话 -> [输出 token, 生成秒数]
+    for (thread, _), (out, secs) in turns.items():
+        r = root(thread)
+        if not r or out <= 0 or secs <= 0:
+            continue
+        c = convs.setdefault(r, [0, 0.0])
+        c[0] += out
+        c[1] += secs
+
+    rates = [out / secs for out, secs in convs.values() if secs > 0]
+    if not rates:
+        return {"rate": None, "convs": 0}
+    return {
+        "rate": sum(rates) / len(rates),
+        "convs": len(rates),
+        "out": sum(out for out, _ in convs.values()),
+        "secs": sum(secs for _, secs in convs.values()),
+        "window_min": window_min,
+    }
 
 
 def fit_tokens_per_pct(sessions: list[SessionTokens]) -> Optional[float]:

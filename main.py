@@ -13,7 +13,10 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication
 
 from config import POLL_INTERVAL_SEC, RUN_LOG
-from tokens import cache_hit_rate, fit_tokens_per_pct, refresh as refresh_tokens, window_usage
+from tokens import (
+    cache_hit_rate, fit_tokens_per_pct, inference_stats, refresh as refresh_tokens,
+    window_usage,
+)
 from usage import CodexAuthError, UsageSnapshot, fetch_usage
 from widget import QuotaWidget
 
@@ -58,12 +61,15 @@ def _collect_tokens(widget: QuotaWidget, snap: UsageSnapshot) -> None:
         else:
             window_start = time.time() - 7 * 86400
         in_t, cached, out = window_usage(sessions, window_start)
+        speed = inference_stats(sessions, window_min=60.0)
         widget.submit_tokens({
             "in_t": in_t,
             "cached": cached,
             "out": out,
             "hit_rate": cache_hit_rate(in_t, cached),
             "per_pct": fit_tokens_per_pct(sessions),
+            "speed": speed["rate"],
+            "speed_convs": speed["convs"],
         })
     except Exception as exc:
         if os.environ.get("CQ_DEBUG"):

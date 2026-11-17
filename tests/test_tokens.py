@@ -4,7 +4,7 @@ from pathlib import Path
 
 from tokens import (
     SessionTokens, cache_hit_rate, fit_tokens_per_pct, fmt_tok,
-    refresh, session_totals, window_usage,
+    inference_stats, refresh, session_totals, window_usage,
 )
 
 
@@ -40,6 +40,61 @@ class TestSessionTotals(unittest.TestCase):
             f.write_text('{"timestamp":"2026-10-30T02:00:41Z","type":"other"}',
                          encoding="utf-8")
             self.assertIsNone(session_totals(f))
+
+    def test_parse_throughput_events(self):
+        """逐次输出与 Reasoning/AgentMessage 生成时长被保留。"""
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "rollout-2026-10-30T10-00-00-01a1-1.jsonl"
+            f.write_text("\n".join([
+                '{"timestamp":"2026-10-30T02:00:00Z","type":"session_meta",'
+                '"payload":{"id":"child","parent_thread_id":"root"}}',
+                _count_evt("2026-10-30T02:00:41Z", 100, 0, 10, "1.0", 1000),
+                '{"timestamp":"2026-10-30T02:00:42Z","type":"token_usage_record",'
+                '"payload":{"thread_id":"child","turn_id":"t1",'
+                '"usage":{"output_tokens":120}}}',
+                '{"timestamp":"2026-10-30T02:00:45Z","type":"event_msg",'
+                '"payload":{"type":"item_completed","turn_id":"t1",'
+                '"item":{"type":"Reasoning"},"started_at_ms":1000,"completed_at_ms":3000}}',
+                '{"timestamp":"2026-10-30T02:00:46Z","type":"event_msg",'
+                '"payload":{"type":"item_completed","turn_id":"t1",'
+                '"item":{"type":"CommandExecution"},"started_at_ms":3000,"completed_at_ms":9000}}',
+            ]), encoding="utf-8")
+            s = session_totals(f, since_ts=0)
+            self.assertEqual((s.thread_id, s.parent_id), ("child", "root"))
+            self.assertEqual(s.token_recs, [(s.token_recs[0][0], "t1", 120)])
+            self.assertEqual(len(s.model_items), 1)
+            self.assertAlmostEqual(s.model_items[0][2], 2.0)
+
+    def test_inference_stats_groups_subagents_and_averages(self):
+        now = 100_000.0
+        root = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="root",
+            token_recs=[(now - 600, "t1", 900)],
+            model_items=[(now - 600, "t1", 30.0)],
+        )
+        child = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="child",
+            parent_id="root",
+            token_recs=[(now - 300, "t2", 600)],
+            model_items=[(now - 300, "t2", 15.0)],
+        )
+        other = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="other",
+            token_recs=[(now - 600, "t3", 300)],
+            model_items=[(now - 600, "t3", 30.0)],
+        )
+        old = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="root",
+            token_recs=[(now - 7200, "t0", 9999)],
+            model_items=[(now - 7200, "t0", 9999.0)],
+        )
+        stats = inference_stats([root, child, other, old], window_min=60, now=now)
+        # root 对话：1500 tok / 45 s = 33.3；other：300 / 30 = 10；再对 2 个对话取平均
+        self.assertEqual(stats["convs"], 2)
+        self.assertAlmostEqual(stats["rate"], (1500 / 45 + 10) / 2)
+
+    def test_inference_stats_empty(self):
+        self.assertEqual(inference_stats([], now=100.0)["rate"], None)
 
     def test_dedup_resumed_chain(self):
         """续聊链两个文件只计最新（其累计含前史，不能重复求和）。"""

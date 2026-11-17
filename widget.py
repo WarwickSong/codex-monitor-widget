@@ -314,6 +314,9 @@ class QuotaWidget(QWidget):
         self.footer = QLabel("", objectName="muted")
         self.extra.setWordWrap(True)
         self.footer.setWordWrap(True)
+        self.extra.setToolTip(
+            "近 1 小时推理吞吐：输出 token（含推理）÷ 模型生成时长，"
+            "不含工具等待与挂机；多对话时按对话取平均")
         pl.addWidget(self.extra)
         pl.addWidget(self.footer)
 
@@ -609,8 +612,17 @@ class QuotaWidget(QWidget):
                             "" if f.fallback_wd else "按历史速率")
             self._fill_card(self.ed_card, f.every_day, f.remaining_all_h, "天", "")
         self._render_tokens(remain)
-        extra = (f"5h 窗口剩余 {100 - snap.five_hour.used_pct:.0f}%"
-                 if snap.five_hour else "")
+        parts = []
+        if snap.five_hour:
+            parts.append(f"5h 剩 {100 - snap.five_hour.used_pct:.0f}%")
+        t = self._tokens or {}
+        speed, convs = t.get("speed"), t.get("speed_convs") or 0
+        if speed:
+            if convs > 1:
+                parts.append(f"推理 ≈{speed:.0f} tok/s/对话 · {convs} 个对话")
+            else:
+                parts.append(f"推理 ≈{speed:.0f} tok/s")
+        extra = " · ".join(parts)
         self.extra.setText(extra)
         self.extra.setVisible(bool(extra))
         ts = datetime.fromtimestamp(snap.fetched_at).strftime("%H:%M")
