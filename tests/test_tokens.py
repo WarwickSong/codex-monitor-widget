@@ -15,7 +15,7 @@ def _count_evt(ts, inp, cached, out, pct, resets, cache_write=0):
         '"cache_write_input_tokens":%d,"output_tokens":%d,"total_tokens":%d}},'
         '"rate_limits":{"primary":{"used_percent":%s,"window_minutes":10080,'
         '"resets_at":%d}}}}'
-        % (ts, inp, cached, cache_write, out, inp + cached + out, pct, resets)
+        % (ts, inp, cached, cache_write, out, inp + out, pct, resets)
     )
 
 
@@ -29,10 +29,10 @@ class TestSessionTotals(unittest.TestCase):
                 _count_evt("2026-10-30T03:00:41Z", 200, 50, 20, "2.5", 1000),
             ]), encoding="utf-8")
             s = session_totals(f)
-            self.assertEqual((s.input_t, s.cached_t, s.output_t), (200, 50, 20))
+            self.assertEqual((s.input_t, s.cached_t, s.output_t), (150, 50, 20))
             self.assertEqual(s.pct_end, 2.5)
             self.assertEqual(s.resets_at, 1000)
-            self.assertEqual(s.total, 270)
+            self.assertEqual(s.total, 220)
 
     def test_no_token_events(self):
         with tempfile.TemporaryDirectory() as td:
@@ -58,12 +58,25 @@ class TestSessionTotals(unittest.TestCase):
                 '{"timestamp":"2026-10-30T02:00:46Z","type":"event_msg",'
                 '"payload":{"type":"item_completed","turn_id":"t1",'
                 '"item":{"type":"CommandExecution"},"started_at_ms":3000,"completed_at_ms":9000}}',
+                '{"timestamp":"2026-10-30T02:00:47Z","type":"event_msg",'
+                '"payload":{"type":"token_count","info":{'
+                '"total_token_usage":{"input_tokens":300,"cached_input_tokens":200,'
+                '"cache_write_input_tokens":0,"output_tokens":40,"total_tokens":340},'
+                '"last_token_usage":{"input_tokens":120,"cached_input_tokens":80,'
+                '"cache_write_input_tokens":0,"output_tokens":30,'
+                '"reasoning_output_tokens":20,"total_tokens":150}},'
+                '"rate_limits":{"primary":{"used_percent":1.5,'
+                '"window_minutes":10080,"resets_at":1000}}}}',
             ]), encoding="utf-8")
             s = session_totals(f, since_ts=0)
             self.assertEqual((s.thread_id, s.parent_id), ("child", "root"))
             self.assertEqual(s.token_recs, [(s.token_recs[0][0], "t1", 120)])
             self.assertEqual(len(s.model_items), 1)
             self.assertAlmostEqual(s.model_items[0][2], 2.0)
+            # output_tokens 已含 reasoning_output_tokens
+            self.assertEqual(len(s.count_samples), 1)
+            ts, pct, resets, inp, cached, out = s.count_samples[0]
+            self.assertEqual((pct, resets, inp, cached, out), (1.5, 1000, 120, 80, 30))
 
     def test_inference_stats_groups_subagents_and_averages(self):
         now = 100_000.0
@@ -109,7 +122,7 @@ class TestSessionTotals(unittest.TestCase):
                            encoding="utf-8")
             ss = refresh(root)
             self.assertEqual(len(ss), 1)
-            self.assertEqual(ss[0].total, 750)
+            self.assertEqual(ss[0].total, 550)
 
 
 class TestFitAndUsage(unittest.TestCase):
@@ -118,26 +131,37 @@ class TestFitAndUsage(unittest.TestCase):
                              input_t=total // 2, cached_t=total // 4,
                              output_t=total - total // 2 - total // 4)
 
+    @staticmethod
+    def _samples(pairs, resets=1000, start=1):
+        """pairs: [(本次总 token, used%)] → 一个只有 count_samples 的会话。"""
+        rows = [(float(start + i), float(pct), resets, int(total), 0, 0)
+                for i, (total, pct) in enumerate(pairs)]
+        return SessionTokens(end_ts=float(start + len(rows) - 1), resets_at=resets,
+                             pct_end=pairs[-1][1], count_samples=rows)
+
     def test_fit_linear(self):
-        # 累计 2M→2%，4M→4%，8M→8%：单会话值 2M/2M/4M
-        ss = [self._sess(2, 2_000_000, end_ts=1), self._sess(4, 2_000_000, end_ts=2),
-              self._sess(8, 4_000_000, end_ts=3)]
-        per_pct = fit_tokens_per_pct(ss)
-        self.assertAlmostEqual(per_pct, 1_000_000, delta=1_000)
+        # 累计 2M→2%，4M→4%，8M→8%：1% ≈ 1M token
+        s = self._samples([(2_000_000, 2), (2_000_000, 4), (4_000_000, 8)])
+        self.assertAlmostEqual(fit_tokens_per_pct([s]), 1_000_000, delta=1_000)
 
     def test_fit_needs_samples(self):
-        self.assertIsNone(fit_tokens_per_pct([self._sess(1, 100)]))
-        self.assertIsNone(fit_tokens_per_pct([self._sess(1, 100), self._sess(1.2, 200)]))
+        self.assertIsNone(fit_tokens_per_pct([self._samples([(100, 1)])]))
+        self.assertIsNone(fit_tokens_per_pct(
+            [self._samples([(100, 1), (100, 1.5), (100, 1.8)])]))  # 跨度 < 2%
 
-    def test_fit_separates_windows(self):
-        """不同 resets_at 分组累积，互不污染。"""
-        ss = [self._sess(2, 2_000_000, resets=1000, end_ts=1),
-              self._sess(4, 2_000_000, resets=1000, end_ts=2),
-              self._sess(8, 4_000_000, resets=1000, end_ts=3),
-              self._sess(2, 2_000_000, resets=2000, end_ts=4),
-              self._sess(4, 2_000_000, resets=2000, end_ts=5),
-              self._sess(8, 4_000_000, resets=2000, end_ts=6)]
-        self.assertAlmostEqual(fit_tokens_per_pct(ss), 1_000_000, delta=1_000)
+    def test_fit_uses_latest_window(self):
+        """旧周期样本不参与新周期的换算。"""
+        old = self._samples([(1_000_000, 1), (1_000_000, 2), (1_000_000, 3)],
+                            resets=1000)
+        new = self._samples([(4_000_000, 2), (4_000_000, 4), (8_000_000, 8)],
+                            resets=2000, start=10)
+        self.assertAlmostEqual(fit_tokens_per_pct([old, new]), 2_000_000, delta=1_000)
+
+    def test_fit_merges_reset_jitter(self):
+        """同一周期的 resets_at 抖动几秒应合并。"""
+        a = self._samples([(2_000_000, 2), (2_000_000, 4)], resets=1000, start=1)
+        b = self._samples([(4_000_000, 8)], resets=1005, start=3)
+        self.assertAlmostEqual(fit_tokens_per_pct([a, b]), 1_000_000, delta=1_000)
 
     def test_window_usage_filters(self):
         ss = [self._sess(2, 100, end_ts=10), self._sess(2, 50, end_ts=20)]

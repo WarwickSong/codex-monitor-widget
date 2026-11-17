@@ -33,6 +33,7 @@ class SessionTokens:
     parent_id: Optional[str] = None
     token_recs: list = field(default_factory=list)   # (ts, turn_id, output_tokens)
     model_items: list = field(default_factory=list)  # (end_ts, turn_id, 秒)
+    count_samples: list = field(default_factory=list)  # (ts, pct, resets_at, 输入, 缓存, 输出)
 
     @property
     def total(self) -> int:
@@ -48,7 +49,7 @@ def _evt_ts(evt: dict) -> Optional[float]:
 
 
 def _parse_count_line(line: str):
-    """单行 → (ts, total_token_usage, used_percent, resets_at)，非 token_count 行返回 None。"""
+    """单行 → (ts, 累计用量, used%, resets_at, 本次用量)，非 token_count 行返回 None。"""
     if '"token_count"' not in line or '"total_token_usage"' not in line:
         return None
     try:
@@ -66,6 +67,7 @@ def _parse_count_line(line: str):
             total,
             primary.get("used_percent"),
             primary.get("resets_at"),
+            info.get("last_token_usage") or {},
         )
     except (ValueError, KeyError, TypeError):
         return None
@@ -77,6 +79,7 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
     thread_id = parent_id = None
     token_recs: list = []
     model_items: list = []
+    count_samples: list = []
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -133,6 +136,14 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                 parsed = _parse_count_line(line)
                 if parsed is None:
                     continue
+                ts_p, _, pct_p, resets_p, last_usage = parsed
+                if last_usage and pct_p is not None and resets_p is not None:
+                    count_samples.append((
+                        ts_p, float(pct_p), int(resets_p),
+                        int(last_usage.get("input_tokens", 0)),
+                        int(last_usage.get("cached_input_tokens", 0)),
+                        int(last_usage.get("output_tokens", 0)),
+                    ))
                 if first is None:
                     first = parsed
                 last = parsed
@@ -140,19 +151,22 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
         return None
     if last is None:
         return None
-    _, total, pct_end, resets_at = last
-    inp = total.get("input_tokens", 0) + total.get("cache_write_input_tokens", 0)
+    _, total, pct_end, resets_at, _ = last
+    cached = int(total.get("cached_input_tokens", 0))
+    inp = (max(0, int(total.get("input_tokens", 0)) - cached)
+           + int(total.get("cache_write_input_tokens", 0)))
     return SessionTokens(
         end_ts=last[0],
         resets_at=resets_at,
         pct_end=pct_end,
         input_t=int(inp),
-        cached_t=int(total.get("cached_input_tokens", 0)),
+        cached_t=cached,
         output_t=int(total.get("output_tokens", 0)),
         thread_id=thread_id,
         parent_id=parent_id,
         token_recs=token_recs,
         model_items=model_items,
+        count_samples=count_samples,
     )
 
 
@@ -201,6 +215,7 @@ def window_usage(sessions: list[SessionTokens], window_start_ts: float):
 
 
 def cache_hit_rate(in_: int, cached: int) -> Optional[float]:
+    """缓存命中率：cached ÷ (非缓存输入 + 缓存输入)。"""
     denom = in_ + cached
     return cached / denom if denom else None
 
@@ -258,37 +273,76 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
 
 
 def fit_tokens_per_pct(sessions: list[SessionTokens]) -> Optional[float]:
-    """实测拟合：1% 额度 ≈ 多少 token（过原点最小二乘，按窗口分组累积）。
+    """实测拟合：1% 额度 ≈ 多少 token。
 
-    原理：同一额度窗口内，会话按时间排序、token 累积，与各时点 used_percent
-    形成过原点直线，斜率倒数即 token/%。样本不足或百分比几乎未动时返回 None。
+    用 token_count 里的“本次用量”（input 已含缓存，output 含 reasoning），
+    按 resets_at 归入额度周期（容差 15 分钟），按时间累积成
+    (累计 token, used_percent) 轨迹，再做带截距的最小二乘：
+    pct = a + b × token，1% ≈ 1 / b。
+    只取最近一个有足够跨度的周期，避免跨周和并发会话污染。
     """
-    by_window: dict[int, list[SessionTokens]] = {}
+    samples = []
     for s in sessions:
-        if s.resets_at is None or s.pct_end is None:
-            continue
-        by_window.setdefault(s.resets_at, []).append(s)
+        for ts, pct, resets, inp, cached, out in s.count_samples:
+            samples.append((resets, ts, pct, inp + out))
+    if not samples:
+        return None
 
-    pairs: list[tuple[float, float]] = []  # (累计token, pct)
-    for group in by_window.values():
-        group.sort(key=lambda s: s.end_ts)
+    # 同一次重置的 resets_at 可能抖动几秒，按 15 分钟合并成同一周期
+    groups: dict[int, list] = {}
+    for resets, ts, pct, total in samples:
+        groups.setdefault(round(resets / 900), []).append((ts, pct, total))
+
+    def fit(rows: list) -> Optional[float]:
+        rows = sorted(rows, key=lambda x: x[0])
+        # 百分比的小幅抖动（≤2%）视为服务端抖动；真正的周期重置才会跌很多
+        segments: list = []
+        cur: list = []
         cum = 0.0
-        prev_pct: Optional[float] = None
-        for s in group:
-            if prev_pct is not None and s.pct_end < prev_pct - 0.05:
-                cum = 0.0  # 同窗口内百分比回落（异常/统计回退），重新起算
-            cum += s.total
-            pairs.append((cum, s.pct_end))
-            prev_pct = s.pct_end
+        prev_pct = None
+        for _, pct, total in rows:
+            if prev_pct is not None and pct < prev_pct - 2.0:
+                if cur:
+                    segments.append(cur)
+                cur = []
+                cum = 0.0
+            cum += total
+            cur.append((cum, pct))
+            prev_pct = pct
+        if cur:
+            segments.append(cur)
 
-    if len(pairs) < 3 or max(p for _, p in pairs) < 2.0:
-        return None
-    num = sum(c * p for c, p in pairs)
-    den = sum(c * c for c, _ in pairs)
-    slope_pct_per_tok = num / den if den else 0.0
-    if slope_pct_per_tok <= 0:
-        return None
-    return 1.0 / slope_pct_per_tok
+        best = None  # (跨度, R²) -> token/1%
+        for pts in segments:
+            if len(pts) < 3:
+                continue
+            p_lo = min(p for _, p in pts)
+            p_hi = max(p for _, p in pts)
+            if p_hi - p_lo < 2.0:
+                continue
+            n = len(pts)
+            mean_c = sum(c for c, _ in pts) / n
+            mean_p = sum(p for _, p in pts) / n
+            var_c = sum((c - mean_c) ** 2 for c, _ in pts)
+            cov = sum((c - mean_c) * (p - mean_p) for c, p in pts)
+            if var_c <= 0 or cov <= 0:
+                continue
+            b = cov / var_c  # pct / token
+            ss = sum((p - (mean_p + b * (c - mean_c))) ** 2 for c, p in pts)
+            ss0 = sum((p - mean_p) ** 2 for _, p in pts)
+            r2 = 1 - ss / ss0 if ss0 else 0
+            if r2 < 0.8:
+                continue
+            score = (p_hi - p_lo, r2)
+            if best is None or score > best[0]:
+                best = (score, 1.0 / b)
+        return best[1] if best else None
+
+    for key in sorted(groups, key=lambda k: -max(x[0] for x in groups[k])):
+        rate = fit(groups[key])
+        if rate:
+            return rate
+    return None
 
 
 def fmt_tok(n: float) -> str:
