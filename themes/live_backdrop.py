@@ -1,24 +1,27 @@
-"""透明玻璃实时背后窗口穿透模糊：WDA_EXCLUDEFROMCAPTURE + 后台 BitBlt + 降采样高斯模糊。
+"""透明玻璃背后窗口穿透模糊：按需合并抓屏 + 后台金字塔模糊 + 拖动整屏切片。
 
 工作原理：
 1. 启用「透明玻璃」时，对小窗与展开面板调用 SetWindowDisplayAffinity(..., WDA_EXCLUDEFROMCAPTURE)，
    使系统屏幕捕获跳过悬浮窗自身（副作用：启用透明玻璃期间，系统截图里拍不到悬浮窗；切换回深色玻璃或
    精密仪器时立即恢复 WDA_NONE）。
-2. 后台守护线程使用 Win32 GetWindowRect + BitBlt 捕获悬浮窗正后方的真实桌面与软件窗口像素；
-   若画面与上一帧完全一致则不发信号（静止时 GUI 线程零重绘、零模糊开销）。
-3. GUI 线程对降采样后的画面做边缘填充高斯模糊，在 paint_shell 中按 28px/17px 圆角路径精确裁切绘制。
+2. 静止/悬停时：后台守护线程按事件驱动刷新（前台窗口变化、展开/缩放、拖动结束立即抓一次；
+   静止待机时降频检查），且小窗与展开面板合并为单次联合外接矩形 BitBlt，
+   在后台线程直接对 QImage 做双级降采样金字塔模糊（主线程零阻塞）。
+3. 拖动时：按下开始拖动的瞬间拍一次整屏并做极速模糊，整段拖动过程 0 次 BitBlt，
+   每帧直接按当前坐标切片绘制并计算局部亮度，做到满帧跟手、无拖影。
 """
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
 import threading
+import time
 import weakref
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene, QWidget
+from PySide6.QtWidgets import QWidget
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -29,9 +32,12 @@ SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
-DOWNSCALE = 4
+BLUR_DOWNSCALE = 6.0
+BLUR_MIDSCALE = 14.0
 BLEED_PHYS = 24
-BLUR_RADIUS = 10
+DRAG_PAD_PX = 8
+IDLE_POLL_COLLAPSED_SEC = 1.5
+IDLE_POLL_EXPANDED_SEC = 0.45
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -167,20 +173,84 @@ def _avg_luminance(img: QImage) -> float:
     return tot / n
 
 
-_BLUR_SCENE: Optional[QGraphicsScene] = None
-_BLUR_ITEM: Optional[QGraphicsPixmapItem] = None
+def _foreground_sig() -> Optional[Tuple[int, int, int, int, int]]:
+    try:
+        fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not fg:
+            return None
+        r = get_window_phys_rect(fg)
+        if r is None:
+            return (fg, 0, 0, 0, 0)
+        return (fg, r[0], r[1], r[2], r[3])
+    except Exception:
+        return None
 
 
-def _get_blur_rig() -> Tuple[QGraphicsScene, QGraphicsPixmapItem]:
-    global _BLUR_SCENE, _BLUR_ITEM
-    if _BLUR_SCENE is None or _BLUR_ITEM is None:
-        _BLUR_SCENE = QGraphicsScene()
-        _BLUR_ITEM = QGraphicsPixmapItem()
-        eff = QGraphicsBlurEffect()
-        eff.setBlurRadius(BLUR_RADIUS)
-        _BLUR_ITEM.setGraphicsEffect(eff)
-        _BLUR_SCENE.addItem(_BLUR_ITEM)
-    return _BLUR_SCENE, _BLUR_ITEM
+def _is_zero_frame(buf: bytes) -> bool:
+    return buf[:64] == b"\x00" * 64 and not any(buf[::4096])
+
+
+def _pyramid_blur_image(raw: QImage, cw: int, ch: int) -> QImage:
+    """双级降采样 + 平滑上采样金字塔模糊（纯 QImage，可安全在后台线程执行）。"""
+    sw = max(4, int(round(cw / BLUR_DOWNSCALE)))
+    sh = max(4, int(round(ch / BLUR_DOWNSCALE)))
+    mw = max(4, int(round(cw / BLUR_MIDSCALE)))
+    mh = max(4, int(round(ch / BLUR_MIDSCALE)))
+    s1 = raw.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    s2 = s1.scaled(mw, mh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return s2.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
+
+def fast_blur_bgra_image(
+    buf: bytes,
+    cw: int,
+    ch: int,
+    pad_x: int,
+    pad_y: int,
+    rw: int,
+    rh: int,
+) -> Optional[Tuple[QImage, float]]:
+    """线程安全：将 BGRA 字节做快速金字塔模糊并裁回窗口区域，返回 (QImage, 平均亮度)。"""
+    if not buf or cw <= 2 or ch <= 2 or rw <= 2 or rh <= 2 or len(buf) < cw * ch * 4:
+        return None
+    raw = QImage(buf, cw, ch, cw * 4, QImage.Format_RGB32)
+    blurred = _pyramid_blur_image(raw, cw, ch)
+    sw, sh = blurred.width(), blurred.height()
+    sx = pad_x * (sw / cw)
+    sy = pad_y * (sh / ch)
+    src_w = max(1.0, rw * (sw / cw))
+    src_h = max(1.0, rh * (sh / ch))
+    tw = max(4, int(round(rw / BLUR_DOWNSCALE)))
+    th = max(4, int(round(rh / BLUR_DOWNSCALE)))
+
+    out = QImage(tw, th, QImage.Format_ARGB32_Premultiplied)
+    out.fill(QColor("#14151c"))
+    p = QPainter(out)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    p.drawImage(QRectF(0.0, 0.0, float(tw), float(th)), blurred, QRectF(sx, sy, src_w, src_h))
+    p.end()
+    lum = _avg_luminance(out)
+    return out, lum
+
+
+def _local_luminance(lum_img: QImage, x0: int, y0: int, w: int, h: int, vx: int, vy: int, vw: int, vh: int) -> float:
+    lw, lh = lum_img.width(), lum_img.height()
+    if lw <= 0 or lh <= 0 or vw <= 0 or vh <= 0:
+        return 64.0
+    ix0 = max(0, min(lw - 1, int(((x0 - vx) / vw) * lw)))
+    iy0 = max(0, min(lh - 1, int(((y0 - vy) / vh) * lh)))
+    ix1 = max(ix0 + 1, min(lw, int(((x0 + w - vx) / vw) * lw) + 1))
+    iy1 = max(iy0 + 1, min(lh, int(((y0 + h - vy) / vh) * lh) + 1))
+    step_x = max(1, (ix1 - ix0) // 6)
+    step_y = max(1, (iy1 - iy0) // 4)
+    tot = 0.0
+    cnt = 0
+    for yy in range(iy0, iy1, step_y):
+        for xx in range(ix0, ix1, step_x):
+            c = lum_img.pixelColor(xx, yy)
+            tot += 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue()
+            cnt += 1
+    return (tot / cnt) if cnt > 0 else 64.0
 
 
 def blur_bgra_frame(
@@ -192,36 +262,16 @@ def blur_bgra_frame(
     rw: int,
     rh: int,
 ) -> Optional[Tuple[QPixmap, float]]:
-    """必须在 GUI 线程调用：将捕获到的 BGRA 字节降采样模糊并裁回窗口区域。"""
-    if not buf or cw <= 2 or ch <= 2 or rw <= 2 or rh <= 2 or len(buf) < cw * ch * 4:
+    """GUI 线程兼容封装：返回 (QPixmap, 平均亮度)。"""
+    res = fast_blur_bgra_image(buf, cw, ch, pad_x, pad_y, rw, rh)
+    if res is None:
         return None
-    raw = QImage(buf, cw, ch, cw * 4, QImage.Format_RGB32)
-    sw = max(4, int(round(cw / DOWNSCALE)))
-    sh = max(4, int(round(ch / DOWNSCALE)))
-    small = raw.scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    lum = _avg_luminance(small)
-
-    epad = 14
-    padded = _pad_small(small, epad)
-    scene, item = _get_blur_rig()
-    scene.setSceneRect(0, 0, padded.width(), padded.height())
-    item.setPixmap(QPixmap.fromImage(padded))
-
-    sx = epad + pad_x * (sw / cw)
-    sy = epad + pad_y * (sh / ch)
-    tw = max(4, int(round(rw * (sw / cw))))
-    th = max(4, int(round(rh * (sh / ch))))
-
-    out = QImage(tw, th, QImage.Format_ARGB32_Premultiplied)
-    out.fill(QColor("#14151c"))
-    p = QPainter(out)
-    scene.render(p, QRectF(0, 0, tw, th), QRectF(sx, sy, rw * (sw / cw), rh * (sh / ch)))
-    p.end()
-    return QPixmap.fromImage(out), lum
+    img, lum = res
+    return QPixmap.fromImage(img), lum
 
 
 class LiveBackdropManager(QObject):
-    """管理透明玻璃主题下的窗口捕获排除与后台实时背景模糊刷新。"""
+    """管理透明玻璃主题下的窗口捕获排除、按需合并抓屏与拖动整屏切片。"""
 
     frame_captured = Signal(object)
 
@@ -232,13 +282,44 @@ class LiveBackdropManager(QObject):
         self._affinity: Dict[int, Tuple[int, bool]] = {}  # wid -> (hwnd, excluded)
         self._lock = threading.Lock()
         self._frames: Dict[int, Tuple[QPixmap, float]] = {}
-        self._last_raw: Dict[int, Tuple[int, int, int, int, bytes]] = {}
+        self._drag_snapshot: Optional[Tuple[QPixmap, QImage, int, int, int, int, int]] = None
+        self._dragging = False
+        self._last_fg_sig: Optional[Tuple[int, int, int, int, int]] = None
+        self._last_capture_at = 0.0
+        self._last_union_sig: Optional[tuple] = None
         self._enabled = False
         self._urgent = False
         self._stopped = False
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.frame_captured.connect(self._on_frame_captured)
+
+    @property
+    def is_dragging(self) -> bool:
+        return self._dragging
+
+    def begin_drag(self) -> None:
+        """拖动开始时拍一次整屏模糊快照，拖动过程中零 BitBlt。"""
+        if not self._enabled:
+            return
+        self._dragging = True
+        vx, vy, vw, vh = _virtual_screen_rect()
+        if vw <= 4 or vh <= 4:
+            return
+        buf = capture_screen_bgra(vx, vy, vw, vh)
+        if not buf or _is_zero_frame(buf) or len(buf) < vw * vh * 4:
+            return
+        raw = QImage(buf, vw, vh, vw * 4, QImage.Format_RGB32)
+        blurred = _pyramid_blur_image(raw, vw, vh)
+        lum_img = blurred.scaled(64, 40, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        padded = _pad_small(blurred, DRAG_PAD_PX)
+        self._drag_snapshot = (QPixmap.fromImage(padded), lum_img, vx, vy, vw, vh, DRAG_PAD_PX)
+
+    def end_drag(self) -> None:
+        """结束拖动：保留快照直至下一帧实时画面到达，避免松手闪黑。"""
+        self._dragging = False
+        self._last_union_sig = None
+        self.request_refresh()
 
     def register(self, widget: QWidget) -> None:
         wid = id(widget)
@@ -252,7 +333,7 @@ class LiveBackdropManager(QObject):
         self._affinity.pop(wid, None)
         with self._lock:
             self._targets.pop(wid, None)
-            self._last_raw.pop(wid, None)
+            self._last_union_sig = None
         set_exclude_from_capture(widget, False)
 
     def sync_widget_state(self, widget: QWidget) -> None:
@@ -286,15 +367,21 @@ class LiveBackdropManager(QObject):
             if changed:
                 w.update()
         if not enabled:
+            self._dragging = False
+            self._drag_snapshot = None
             self._frames.clear()
+            self._last_capture_at = 0.0
+            self._last_fg_sig = None
             with self._lock:
-                self._last_raw.clear()
+                self._last_union_sig = None
             return
         if self._thread is None or not self._thread.is_alive():
             self._stopped = False
+            self._urgent = not self._dragging
             self._thread = threading.Thread(target=self._worker_loop, daemon=True)
             self._thread.start()
-        self.request_refresh()
+        elif not self._dragging:
+            self.request_refresh()
 
     def request_refresh(self) -> None:
         if not self._enabled:
@@ -323,11 +410,15 @@ class LiveBackdropManager(QObject):
             w = wref()
             if w is not None:
                 set_exclude_from_capture(w, False)
+        self._dragging = False
+        self._drag_snapshot = None
         self._frames.clear()
         self._affinity.clear()
+        self._last_capture_at = 0.0
+        self._last_fg_sig = None
         with self._lock:
             self._targets.clear()
-            self._last_raw.clear()
+            self._last_union_sig = None
 
     def inject_frame_for_test(self, widget: QWidget, pm: QPixmap, lum: float) -> None:
         self._frames[id(widget)] = (pm, lum)
@@ -338,6 +429,36 @@ class LiveBackdropManager(QObject):
         widget: QWidget,
         clip_path: QPainterPath,
     ) -> Optional[float]:
+        if self._drag_snapshot is not None:
+            pm, lum_img, vx, vy, vw, vh, pad_px = self._drag_snapshot
+            if not pm.isNull() and vw > 0 and vh > 0:
+                rect = None
+                try:
+                    rect = get_window_phys_rect(int(widget.winId()))
+                except RuntimeError:
+                    rect = None
+                if rect is None:
+                    rect = (widget.x(), widget.y(), widget.width(), widget.height())
+                rx, ry, rw, rh = rect
+                inner_w = max(1, pm.width() - 2 * pad_px)
+                inner_h = max(1, pm.height() - 2 * pad_px)
+                src = QRectF(
+                    pad_px + (rx - vx) * (inner_w / vw),
+                    pad_px + (ry - vy) * (inner_h / vh),
+                    max(1.0, rw * (inner_w / vw)),
+                    max(1.0, rh * (inner_h / vh)),
+                )
+                painter.save()
+                painter.setClipPath(clip_path)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawPixmap(
+                    QRectF(0.0, 0.0, float(widget.width()), float(widget.height())),
+                    pm,
+                    src,
+                )
+                painter.restore()
+                return _local_luminance(lum_img, rx, ry, rw, rh, vx, vy, vw, vh)
+
         entry = self._frames.get(id(widget))
         if entry is None:
             return None
@@ -355,19 +476,18 @@ class LiveBackdropManager(QObject):
         painter.restore()
         return lum
 
-    def _on_frame_captured(self, payload: tuple) -> None:
-        wid, buf, cw, ch, pad_x, pad_y, rw, rh = payload
+    def _on_frame_captured(self, batch: list) -> None:
         if not self._enabled:
             return
-        wref = self._widgets.get(wid)
-        w = wref() if wref is not None else None
-        if w is None:
-            return
-        res = blur_bgra_frame(buf, cw, ch, pad_x, pad_y, rw, rh)
-        if res is None:
-            return
-        self._frames[wid] = res
-        w.update()
+        if not self._dragging:
+            self._drag_snapshot = None
+        for wid, img, lum in batch:
+            wref = self._widgets.get(wid)
+            w = wref() if wref is not None else None
+            if w is None or img.isNull():
+                continue
+            self._frames[wid] = (QPixmap.fromImage(img), lum)
+            w.update()
 
     def _worker_loop(self) -> None:
         while not self._stopped:
@@ -375,42 +495,74 @@ class LiveBackdropManager(QObject):
                 self._wake.wait(0.4)
                 self._wake.clear()
                 continue
+            if self._dragging:
+                self._wake.wait(0.1)
+                self._wake.clear()
+                continue
+
+            urgent = self._urgent
             self._urgent = False
             with self._lock:
                 items = [(wid, hwnd) for wid, (hwnd, vis) in self._targets.items() if vis and hwnd]
-            if items:
+
+            rects: List[Tuple[int, int, Tuple[int, int, int, int]]] = []
+            for wid, hwnd in items:
+                r = get_window_phys_rect(hwnd)
+                if r is not None:
+                    rects.append((wid, hwnd, r))
+
+            if not rects:
+                self._wake.wait(0.25)
+                self._wake.clear()
+                continue
+
+            now = time.monotonic()
+            fg_sig = _foreground_sig()
+            fg_changed = fg_sig != self._last_fg_sig
+            poll_interval = IDLE_POLL_EXPANDED_SEC if len(rects) > 1 else IDLE_POLL_COLLAPSED_SEC
+            due = (
+                urgent
+                or self._last_capture_at == 0.0
+                or fg_changed
+                or (now - self._last_capture_at) >= poll_interval
+            )
+            if not due:
+                self._wake.wait(0.25)
+                self._wake.clear()
+                continue
+
+            try:
                 vx, vy, vw, vh = _virtual_screen_rect()
-                for wid, hwnd in items:
-                    if self._stopped or not self._enabled:
-                        break
-                    try:
-                        rect = get_window_phys_rect(hwnd)
-                        if rect is None:
-                            continue
-                        rx, ry, rw, rh = rect
-                        cx = max(vx, rx - BLEED_PHYS)
-                        cy = max(vy, ry - BLEED_PHYS)
-                        cx2 = min(vx + vw, rx + rw + BLEED_PHYS)
-                        cy2 = min(vy + vh, ry + rh + BLEED_PHYS)
-                        cw, ch = cx2 - cx, cy2 - cy
-                        if cw <= 4 or ch <= 4:
-                            continue
-                        buf = capture_screen_bgra(cx, cy, cw, ch)
-                        if not buf:
-                            continue
-                        # 全零画面（锁屏或安全桌面）跳过，保留上一有效帧或回退
-                        if buf[:64] == b"\x00" * 64 and not any(buf[::4096]):
-                            continue
-                        sig = (rx, ry, rw, rh, buf)
+                ux = max(vx, min(r[0] for _, _, r in rects) - BLEED_PHYS)
+                uy = max(vy, min(r[1] for _, _, r in rects) - BLEED_PHYS)
+                ux2 = min(vx + vw, max(r[0] + r[2] for _, _, r in rects) + BLEED_PHYS)
+                uy2 = min(vy + vh, max(r[1] + r[3] for _, _, r in rects) + BLEED_PHYS)
+                uw, uh = ux2 - ux, uy2 - uy
+                if uw > 4 and uh > 4:
+                    buf = capture_screen_bgra(ux, uy, uw, uh)
+                    self._last_capture_at = now
+                    self._last_fg_sig = fg_sig
+                    if buf and not _is_zero_frame(buf):
+                        rect_key = tuple((wid, r) for wid, _, r in rects)
+                        union_sig = (ux, uy, uw, uh, rect_key, buf)
                         with self._lock:
-                            if self._last_raw.get(wid) == sig:
-                                continue
-                            self._last_raw[wid] = sig
-                        self.frame_captured.emit((wid, buf, cw, ch, rx - cx, ry - cy, rw, rh))
-                    except Exception:
-                        continue
-            wait_sec = 0.025 if self._urgent else 0.095
-            self._wake.wait(wait_sec)
+                            unchanged = self._last_union_sig == union_sig
+                            if not unchanged:
+                                self._last_union_sig = union_sig
+                        if not unchanged:
+                            batch: List[Tuple[int, QImage, float]] = []
+                            for wid, _, (rx, ry, rw, rh) in rects:
+                                if self._stopped or not self._enabled or self._dragging:
+                                    break
+                                res = fast_blur_bgra_image(buf, uw, uh, rx - ux, ry - uy, rw, rh)
+                                if res is not None:
+                                    batch.append((wid, res[0], res[1]))
+                            if batch and not self._dragging:
+                                self.frame_captured.emit(batch)
+            except Exception:
+                pass
+
+            self._wake.wait(0.25)
             self._wake.clear()
 
 

@@ -183,6 +183,101 @@ class TestLiveBackdrop(unittest.TestCase):
             mgr.shutdown()
             w.close()
 
+    def test_drag_snapshot_slices_by_window_position_without_recapture(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QWidget
+
+        mgr = LiveBackdropManager()
+        w = QWidget()
+        w.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        w.setAttribute(Qt.WA_TranslucentBackground)
+        w.resize(120, 80)
+        w.show()
+        _APP.processEvents()
+
+        # 左半边深色 #101018，右半边浅色 #f0f4ff（400x200 BGRA）
+        row = bytes((0x18, 0x10, 0x10, 0xFF)) * 200 + bytes((0xFF, 0xF4, 0xF0, 0xFF)) * 200
+        two_tone = row * 200
+        calls = {"n": 0}
+
+        def fake_capture(_x, _y, cw, ch):
+            calls["n"] += 1
+            return two_tone if (cw, ch) == (400, 200) else bytes((0x80, 0x80, 0x80, 0xFF)) * (cw * ch)
+
+        try:
+            with patch("themes.live_backdrop._virtual_screen_rect", return_value=(0, 0, 400, 200)), \
+                 patch("themes.live_backdrop.capture_screen_bgra", side_effect=fake_capture):
+                mgr.register(w)
+                mgr._enabled = True  # 不启动后台线程，专门验证拖动快照切片
+                mgr.begin_drag()
+                self.assertTrue(mgr.is_dragging)
+                self.assertEqual(calls["n"], 1)
+
+                canvas = QImage(120, 80, QImage.Format_ARGB32_Premultiplied)
+                path = QPainterPath()
+                path.addRoundedRect(QRectF(0, 0, 120, 80), 16, 16)
+
+                with patch("themes.live_backdrop.get_window_phys_rect", return_value=(20, 40, 120, 80)):
+                    p = QPainter(canvas)
+                    lum_left = mgr.paint_for_widget(p, w, path)
+                    p.end()
+
+                with patch("themes.live_backdrop.get_window_phys_rect", return_value=(260, 40, 120, 80)):
+                    p = QPainter(canvas)
+                    lum_right = mgr.paint_for_widget(p, w, path)
+                    p.end()
+
+                self.assertEqual(calls["n"], 1)
+                self.assertIsNotNone(lum_left)
+                self.assertIsNotNone(lum_right)
+                self.assertLess(lum_left, 80.0)
+                self.assertGreater(lum_right, 180.0)
+                mgr.end_drag()
+                self.assertFalse(mgr.is_dragging)
+        finally:
+            mgr.shutdown()
+            w.close()
+
+    def test_merged_capture_uses_single_bitblt_for_two_widgets(self):
+        import time
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QWidget
+
+        mgr = LiveBackdropManager()
+        w1 = QWidget()
+        w2 = QWidget()
+        for w, geo in ((w1, (100, 100, 140, 40)), (w2, (100, 150, 200, 120))):
+            w.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+            w.setAttribute(Qt.WA_TranslucentBackground)
+            w.setGeometry(*geo)
+            w.show()
+        _APP.processEvents()
+
+        calls = {"n": 0}
+
+        def fake_capture(_x, _y, cw, ch):
+            calls["n"] += 1
+            return bytes((0x99, 0x66, 0x33, 0xFF)) * (cw * ch)
+
+        try:
+            with patch("themes.live_backdrop.capture_screen_bgra", side_effect=fake_capture):
+                mgr.register(w1)
+                mgr.register(w2)
+                mgr.set_enabled(True)
+                deadline = time.monotonic() + 1.5
+                while (id(w1) not in mgr._frames or id(w2) not in mgr._frames) and time.monotonic() < deadline:
+                    _APP.processEvents()
+                    time.sleep(0.02)
+            self.assertIn(id(w1), mgr._frames)
+            self.assertIn(id(w2), mgr._frames)
+            self.assertFalse(mgr._frames[id(w1)][0].isNull())
+            self.assertFalse(mgr._frames[id(w2)][0].isNull())
+            self.assertEqual(calls["n"], 1)
+        finally:
+            mgr.shutdown()
+            w1.close()
+            w2.close()
+
 
 class TestIconsAndPrimitives(unittest.TestCase):
     def test_all_vector_primitives_render_without_error(self):

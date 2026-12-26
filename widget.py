@@ -1075,6 +1075,9 @@ class PanelPopup(QWidget):
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
+        if getattr(self._owner, "_use_live_backdrop", False) and SHARED_LIVE_BACKDROP.is_dragging:
+            self.update()
+            return
         self._owner._sync_live_backdrop(refresh=True)
 
     def resizeEvent(self, event) -> None:
@@ -1313,7 +1316,7 @@ class QuotaWidget(QWidget):
         SHARED_LIVE_BACKDROP.sync_widget_state(self)
         if hasattr(self, "popup"):
             SHARED_LIVE_BACKDROP.sync_widget_state(self.popup)
-        if want and refresh:
+        if want and refresh and not SHARED_LIVE_BACKDROP.is_dragging:
             SHARED_LIVE_BACKDROP.request_refresh()
 
     def _reload_raw_trend(self) -> None:
@@ -1513,6 +1516,9 @@ class QuotaWidget(QWidget):
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
+        if getattr(self, "_use_live_backdrop", False) and SHARED_LIVE_BACKDROP.is_dragging:
+            self.update()
+            return
         self._sync_live_backdrop(refresh=True)
 
     def resizeEvent(self, event) -> None:
@@ -1637,6 +1643,8 @@ class QuotaWidget(QWidget):
         gpos, origin = self._press_pos
         delta = e.globalPosition().toPoint() - gpos
         if self._dragging or delta.manhattanLength() > 4:
+            if not self._dragging and self._use_live_backdrop and self.theme.is_clear_glass:
+                SHARED_LIVE_BACKDROP.begin_drag()
             self._dragging = True
             self.move(self._clamp_pos(origin + delta))
             self.update()
@@ -1644,10 +1652,13 @@ class QuotaWidget(QWidget):
                 self._place_popup()
 
     def mouseReleaseEvent(self, e) -> None:
-        if e.button() == Qt.LeftButton and not self._dragging:
+        was_dragging = self._dragging
+        if e.button() == Qt.LeftButton and not was_dragging:
             QDesktopServices.openUrl(QUrl(USAGE_PAGE))
         self._press_pos = None
         self._dragging = False
+        if was_dragging and self._use_live_backdrop and self.theme.is_clear_glass:
+            SHARED_LIVE_BACKDROP.end_drag()
 
     def contextMenuEvent(self, e) -> None:
         self.show_context_menu(e.globalPos())
