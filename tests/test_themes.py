@@ -1,0 +1,124 @@
+import unittest
+from pathlib import Path
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath
+from PySide6.QtWidgets import QApplication
+
+from themes import THEME_LABELS, THEME_ORDER, get_theme
+from themes.icons import (
+    draw_activity_rings,
+    draw_chevron,
+    draw_dot_matrix,
+    draw_instrument_scale,
+    draw_model_icon,
+    draw_warning_icon,
+)
+from themes.wallpaper import WallpaperBlurCache, fit_wallpaper
+from viewmodel import PoolTelemetry, PoolView
+
+_APP = QApplication.instance() or QApplication([])
+
+
+def _sample_pool(pool_id="codex", status="ok", w=62.0, h=88.0, t=50.0) -> PoolView:
+    return PoolView(
+        pool_id=pool_id,
+        label={"codex": "Codex", "gemini": "Gemini", "claude": "Claude Opus"}.get(pool_id, pool_id),
+        short_label={"codex": "Codex", "gemini": "Gemini", "claude": "Opus"}.get(pool_id, pool_id),
+        status=status,
+        weekly_remain_pct=w,
+        five_hour_remain_pct=h,
+        reset_weekly_days=3.5,
+        reset_5h_text="2 小时",
+        time_cursor_pct=t,
+        runway_days=4.5,
+        wd_runway_days=3.2,
+        wd_remaining_days=2.5,
+        remain_equiv_tokens=18_600_000.0,
+        telemetry=PoolTelemetry(per_pct_med=300_000, speed=102.0, model_name="Helium"),
+        shared_note="与同组其他模型共用额度" if pool_id == "claude" else None,
+        error=None,
+        is_stale=False,
+    )
+
+
+class TestThemeRegistry(unittest.TestCase):
+    def test_order_and_fallback(self):
+        self.assertEqual(THEME_ORDER, ("clear_glass", "dark_glass", "instrument"))
+        for tid in THEME_ORDER:
+            th = get_theme(tid)
+            self.assertEqual(th.id, tid)
+            self.assertIn(tid, THEME_LABELS)
+            self.assertTrue(th.menu_qss())
+        self.assertEqual(get_theme("nonexistent").id, "dark_glass")
+
+
+class TestWallpaperBlur(unittest.TestCase):
+    def test_fit_wallpaper_modes(self):
+        src = QImage(400, 100, QImage.Format_RGB32)
+        src.fill(QColor("#336699"))
+        for style in ("10", "6", "2", "0"):
+            out = fit_wallpaper(src, 200, 200, style=style, tile="0")
+            self.assertEqual((out.width(), out.height()), (200, 200))
+
+    def test_padded_blur_has_no_edge_bleed_and_rounded_corner_is_transparent(self):
+        src = QImage(640, 360, QImage.Format_RGB32)
+        p0 = QPainter(src)
+        grad = QLinearGradient(0, 0, 640, 360)
+        grad.setColorAt(0.0, QColor("#ff6644"))
+        grad.setColorAt(1.0, QColor("#3366ff"))
+        p0.fillRect(0, 0, 640, 360, grad)
+        p0.end()
+
+        cache = WallpaperBlurCache()
+        pm, avg_lum = cache.bake_image(src, 640, 360, dpr=1.0, style="10", tile="0", radius=24)
+        img = pm.toImage()
+        self.assertEqual((img.width(), img.height()), (640, 360))
+        self.assertEqual(img.pixelColor(0, 0).alpha(), 255)
+        self.assertEqual(img.pixelColor(639, 359).alpha(), 255)
+        self.assertTrue(20.0 < avg_lum < 240.0)
+
+        # Clip to a 28px rounded rect and confirm corners outside radius stay transparent
+        canvas = QImage(160, 120, QImage.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.Antialiasing)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, 160, 120), 28, 28)
+        p.setClipPath(path)
+        p.drawPixmap(QRectF(0, 0, 160, 120), pm, QRectF(0, 0, 160, 120))
+        p.end()
+        self.assertEqual(canvas.pixelColor(1, 1).alpha(), 0)
+        self.assertEqual(canvas.pixelColor(80, 60).alpha(), 255)
+
+    def test_missing_wallpaper_returns_none(self):
+        cache = WallpaperBlurCache()
+        self.assertIsNone(cache.load_image(Path(r"Z:\definitely_missing_wallpaper_12345.jpg")))
+
+
+class TestIconsAndPrimitives(unittest.TestCase):
+    def test_all_vector_primitives_render_without_error(self):
+        pools = [
+            _sample_pool("codex", "ok", 62, 88, 50),
+            _sample_pool("gemini", "ok", 80, 94, 65),
+            _sample_pool("claude", "burst", 46, 8, 47),
+        ]
+        canvas = QImage(320, 80, QImage.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.Antialiasing)
+        for idx, pid in enumerate(("codex", "gemini", "claude", "future")):
+            draw_model_icon(p, QRectF(idx * 20, 4, 16, 16), pid)
+            draw_model_icon(p, QRectF(idx * 20, 24, 16, 16), pid, mono_color=QColor("#161616"))
+        draw_warning_icon(p, QRectF(90, 4, 16, 16), QColor("#FFC24A"))
+        draw_chevron(p, QRectF(110, 4, 12, 12), False, QColor("#ffffff"))
+        draw_chevron(p, QRectF(126, 4, 12, 12), True, QColor("#ffffff"))
+        draw_activity_rings(p, QRectF(150, 4, 48, 48), pools, stroke_width=4.5, gap=1.5)
+        draw_dot_matrix(p, QRectF(210, 10, 60, 20), pools)
+        draw_instrument_scale(p, QRectF(10, 48, 280, 22), pools[2])
+        p.end()
+        self.assertGreater(canvas.pixelColor(150 + 24, 4 + 2).alpha(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
