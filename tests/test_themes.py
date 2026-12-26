@@ -16,6 +16,7 @@ from themes.icons import (
     draw_warning_icon,
 )
 from themes.wallpaper import WallpaperBlurCache, fit_wallpaper
+from themes.live_backdrop import LiveBackdropManager, blur_bgra_frame, set_exclude_from_capture
 from viewmodel import PoolTelemetry, PoolView
 
 _APP = QApplication.instance() or QApplication([])
@@ -107,6 +108,46 @@ class TestWallpaperBlur(unittest.TestCase):
     def test_missing_wallpaper_returns_none(self):
         cache = WallpaperBlurCache()
         self.assertIsNone(cache.load_image(Path(r"Z:\definitely_missing_wallpaper_12345.jpg")))
+
+
+class TestLiveBackdrop(unittest.TestCase):
+    def test_blur_bgra_frame_crops_bleed_and_computes_luminance(self):
+        from PySide6.QtWidgets import QWidget
+        cw, ch = 240, 180
+        src = QImage(cw, ch, QImage.Format_RGB32)
+        p0 = QPainter(src)
+        grad = QLinearGradient(0, 0, cw, ch)
+        grad.setColorAt(0.0, QColor("#22d3ee"))
+        grad.setColorAt(1.0, QColor("#6366f1"))
+        p0.fillRect(0, 0, cw, ch, grad)
+        p0.end()
+        buf = bytes(src.constBits())
+
+        res = blur_bgra_frame(buf, cw, ch, pad_x=24, pad_y=24, rw=192, rh=132)
+        self.assertIsNotNone(res)
+        pm, lum = res
+        self.assertFalse(pm.isNull())
+        self.assertTrue(30.0 < lum < 230.0)
+        self.assertEqual(pm.toImage().pixelColor(pm.width() // 2, pm.height() // 2).alpha(), 255)
+
+        mgr = LiveBackdropManager()
+        w = QWidget()
+        w.resize(128, 88)
+        mgr.register(w)
+        self.assertTrue(set_exclude_from_capture(w, True) in (True, False))
+        mgr.inject_frame_for_test(w, pm, lum)
+        canvas = QImage(128, 88, QImage.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(8, 8, 112, 72), 28, 28)
+        painted_lum = mgr.paint_for_widget(p, w, path)
+        p.end()
+        self.assertIsNotNone(painted_lum)
+        self.assertEqual(canvas.pixelColor(9, 9).alpha(), 0)
+        self.assertEqual(canvas.pixelColor(64, 44).alpha(), 255)
+        mgr.shutdown()
+        w.close()
 
 
 class TestIconsAndPrimitives(unittest.TestCase):
