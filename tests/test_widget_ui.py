@@ -106,7 +106,12 @@ class TestWidgetUI(unittest.TestCase):
         expanded_h = self.w.popup.height()
         self.assertGreater(expanded_h, collapsed_h)
         row = self.w._row_widgets["claude"]
-        self.assertIn("与同组其他模型共用额度", row.detail_text_for_test())
+        detail = row.detail_text_for_test()
+        self.assertIn("与同组其他模型共用额度", detail)
+        self.assertIn("不含缓存", detail)
+        self.assertIn("76%（1400万）", detail)
+        self.assertIn("本周新输入 / 输出", detail)
+        self.assertIn("100万 / 62万", detail)
         self.w.toggle_row("claude")
         _APP.processEvents()
         self.assertIsNone(self.w.open_pool_id)

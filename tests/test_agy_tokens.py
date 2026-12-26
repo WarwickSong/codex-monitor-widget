@@ -162,24 +162,24 @@ class TestAgyInferenceAndCalibration(unittest.TestCase):
             conv_id="c1",
             end_ts=130.0,
             steps=[
-                (105.0, "claude", "claude-opus-5-5-high", 100_000, 900_000, 0),   # 1M in (100 -> 110)
-                (115.0, "claude", "claude-opus-5-5-high", 200_000, 1_800_000, 0), # 2M in (110 -> 120)
-                (125.0, "claude", "claude-opus-5-5-high", 100_000, 900_000, 0),   # 1M in (120 -> 130)
-                (125.0, "gemini", "gemini-4-carbon-high", 999_999, 0, 0),         # other pool ignored
+                (105.0, "claude", "claude-opus-5-5-high", 100_000, 900_000, 50_000),   # 150k net (100 -> 110)
+                (115.0, "claude", "claude-opus-5-5-high", 200_000, 1_800_000, 100_000), # 300k net (110 -> 120)
+                (125.0, "claude", "claude-opus-5-5-high", 100_000, 900_000, 50_000),   # 150k net (120 -> 130)
+                (125.0, "gemini", "gemini-4-carbon-high", 999_999, 0, 0),               # other pool ignored
             ],
             speed_recs=[],
         )
         raw_history = [
             (100.0, 10.0, resets),
-            (110.0, 11.0, resets),  # +1M for +1%
-            (120.0, 12.0, resets),  # +2M for +1%
-            (130.0, 13.0, resets),  # +1M for +1%
+            (110.0, 11.0, resets),  # +150k net for +1%
+            (120.0, 12.0, resets),  # +300k net for +1%
+            (130.0, 13.0, resets),  # +150k net for +1%
         ]
         cal = agy_calibration([tr], "claude", raw_history)
-        self.assertAlmostEqual(cal["per_pct_last"], 1_000_000, delta=1)
-        self.assertAlmostEqual(cal["per_pct_med"], 1_000_000, delta=1)
+        self.assertAlmostEqual(cal["per_pct_last"], 150_000, delta=1)
+        self.assertAlmostEqual(cal["per_pct_med"], 150_000, delta=1)
         self.assertEqual(len(cal["eq_series"]), 3)
-        self.assertEqual([round(x["v"] / 1e6) for x in cal["eq_series"]], [1, 2, 1])
+        self.assertEqual([round(x["v"]) for x in cal["eq_series"]], [150_000, 300_000, 150_000])
 
     def test_calibration_under_one_percent_reports_calibrating(self):
         from agy_tokens import TranscriptTokens
@@ -187,14 +187,14 @@ class TestAgyInferenceAndCalibration(unittest.TestCase):
         tr = TranscriptTokens(
             conv_id="c1",
             end_ts=110.0,
-            steps=[(105.0, "gemini", "gemini-4-carbon-high", 50_000, 450_000, 0)],
+            steps=[(105.0, "gemini", "gemini-4-carbon-high", 50_000, 450_000, 10_000)],
             speed_recs=[],
         )
         raw_history = [(100.0, 4.0, resets), (110.0, 4.5, resets)]
         cal = agy_calibration([tr], "gemini", raw_history)
         self.assertIsNone(cal["per_pct_last"])
         self.assertIsNone(cal["per_pct_med"])
-        self.assertEqual(cal["calibrating_tokens"], 500_000)
+        self.assertEqual(cal["calibrating_tokens"], 60_000)
 
 
 if __name__ == "__main__":

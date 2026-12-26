@@ -374,12 +374,13 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
 
 
 def _samples_by_window(sessions: list[SessionTokens]) -> dict:
-    """按 resets_at（15 分钟容差）分组 → [(ts, pct, input+output)]。"""
+    """按 resets_at（15 分钟容差）分组 → [(ts, pct, 非缓存输入+输出)]。"""
     groups: dict[int, list] = {}
     for s in sessions:
         for ts, pct, resets, inp, cached, out in s.count_samples:
+            net = max(0, inp - cached) + out
             groups.setdefault(round(resets / 900), []).append(
-                (ts, float(pct), inp + out))
+                (ts, float(pct), net))
     return groups
 
 
@@ -426,9 +427,10 @@ def _window_bucket(pts: list, k: int) -> float:
 
 def marginal_token_stats(sessions: list[SessionTokens],
                          buckets: int = 8) -> Optional[dict]:
-    """最近 1% 额度实际换到了多少 token，以及近 N 个 1% 的中位数。
+    """最近 1% 额度实际换到了多少净有效 token，以及近 N 个 1% 的中位数。
 
-    用 token_count 的“本次用量”（input 已含缓存，output 含 reasoning），
+    用 token_count 的“本次用量”按 非缓存输入 + 输出 计算
+    （Codex 的 input_tokens 含 cached_input_tokens，需扣减；output 含 reasoning），
     只取最近一个额度窗口；同一窗口内百分比回落取运行最大值。
     """
     groups = _samples_by_window(sessions)

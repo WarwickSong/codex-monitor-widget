@@ -213,6 +213,18 @@ class TestMarginalAndUsage(unittest.TestCase):
         self.assertAlmostEqual(r["last"], 1_000_000, delta=1)
         self.assertAlmostEqual(r["median"], 1_000_000, delta=1)
 
+    def test_marginal_excludes_cached_input_tokens(self):
+        rows = [
+            (float(1 + i), float(pct), 1000, 1_000_000, 900_000, 50_000)
+            for i, pct in enumerate((0, 1, 2, 3))
+        ]
+        s = SessionTokens(end_ts=4.0, resets_at=1000, pct_end=3.0, count_samples=rows)
+        r = marginal_token_stats([s])
+        self.assertAlmostEqual(r["last"], 150_000, delta=1)
+        self.assertAlmostEqual(r["median"], 150_000, delta=1)
+        series = marginal_series([s])
+        self.assertEqual([round(x["v"]) for x in series], [150_000, 150_000, 150_000])
+
     def test_last_one_percent_nonuniform(self):
         s = self._samples([(500_000, 0), (1_500_000, 1), (500_000, 2),
                            (2_500_000, 3), (1_000_000, 4)])

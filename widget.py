@@ -667,7 +667,7 @@ class PoolRowWidget(QWidget):
 
         self._eq_hdr = QHBoxLayout()
         self._eq_hdr.setSpacing(6)
-        self._eq_k = QLabel("1% ≈ token（含缓存）")
+        self._eq_k = QLabel("1% ≈ token（不含缓存）")
         self._eq_v = QLabel("")
         self._eq_v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._eq_hdr.addWidget(self._eq_k)
@@ -679,7 +679,7 @@ class PoolRowWidget(QWidget):
         dl.addWidget(self._spark)
 
         self._kv_labels: list[tuple[QLabel, QLabel]] = []
-        for title in ("只在工作日用", "每天都用", "缓存命中", "本周输入 / 输出"):
+        for title in ("只在工作日用", "每天都用", "缓存命中", "本周新输入 / 输出"):
             r = QHBoxLayout()
             r.setSpacing(6)
             k = QLabel(title)
@@ -741,7 +741,7 @@ class PoolRowWidget(QWidget):
             lbl.setFont(f_txt)
         self._eq_k.setStyleSheet(f"color: {theme.text_sub};")
         self._eq_v.setStyleSheet(f"color: {theme.text_main};")
-        self._eq_k.setText("1% ≈ TOKEN" if theme.is_instrument else "1% ≈ token（含缓存）")
+        self._eq_k.setText("1% ≈ 净 TOKEN" if theme.is_instrument else "1% ≈ token（不含缓存）")
 
         if tel.per_pct_med or tel.per_pct_last:
             parts = []
@@ -773,9 +773,15 @@ class PoolRowWidget(QWidget):
             if pv.runway_days is not None
             else "--"
         )
-        hit_txt = f"{tel.hit_rate * 100:.0f}%" if tel.hit_rate is not None else "--"
-        total_in = tel.in_t + tel.cached_t
-        io_txt = f"{fmt_tok(total_in)}（含缓存） / {fmt_tok(tel.out_t)}" if (total_in or tel.out_t) else "--"
+        if tel.hit_rate is not None:
+            hit_txt = (
+                f"{tel.hit_rate * 100:.0f}%（{fmt_tok(tel.cached_t)}）"
+                if tel.cached_t > 0
+                else f"{tel.hit_rate * 100:.0f}%"
+            )
+        else:
+            hit_txt = "--"
+        io_txt = f"{fmt_tok(tel.in_t)} / {fmt_tok(tel.out_t)}" if (tel.in_t or tel.out_t) else "--"
         for (k_lbl, v_lbl), val in zip(self._kv_labels, (wd_txt, ed_txt, hit_txt, io_txt)):
             k_lbl.setFont(f_txt)
             v_lbl.setFont(f_val)

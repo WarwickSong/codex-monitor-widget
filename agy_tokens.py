@@ -235,12 +235,12 @@ def agy_calibration(
     buckets: int = 8,
     limit: int = 100,
 ) -> dict:
-    """将 agy usage 轮询百分比轨迹与 transcript.jsonl 的 token 增量对齐。"""
+    """将 agy usage 轮询百分比轨迹与 transcript.jsonl 的净有效 token（非缓存输入 + 输出）增量对齐。"""
     step_events: list[tuple[float, int]] = []
     for tr in transcripts:
         for ts, p_id, _model, in_t, cached_t, out_t in tr.steps:
             if p_id == pool_id:
-                tot = in_t + cached_t + out_t
+                tot = in_t + out_t
                 if tot > 0:
                     step_events.append((ts, tot))
     step_events.sort()
