@@ -1,10 +1,11 @@
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 from tokens import (
-    SessionTokens, cache_hit_rate, fit_tokens_per_pct, fmt_tok,
-    inference_stats, refresh, session_totals, window_usage,
+    SessionTokens, cache_hit_rate, fmt_tok, inference_stats,
+    marginal_series, marginal_token_stats, refresh, session_totals, window_usage,
 )
 
 
@@ -42,22 +43,43 @@ class TestSessionTotals(unittest.TestCase):
             self.assertIsNone(session_totals(f))
 
     def test_parse_throughput_events(self):
-        """逐次输出与 Reasoning/AgentMessage 生成时长被保留。"""
+        """一条模型响应的时长从首个输出项算到 token_usage_record。"""
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / "rollout-2026-10-30T10-00-00-01a1-1.jsonl"
+            record_ts = datetime.fromisoformat(
+                "2026-10-30T02:00:47+00:00").timestamp()
+            base = record_ts - 6.0
             f.write_text("\n".join([
                 '{"timestamp":"2026-10-30T02:00:00Z","type":"session_meta",'
-                '"payload":{"id":"child","parent_thread_id":"root"}}',
-                _count_evt("2026-10-30T02:00:41Z", 100, 0, 10, "1.0", 1000),
-                '{"timestamp":"2026-10-30T02:00:42Z","type":"token_usage_record",'
-                '"payload":{"thread_id":"child","turn_id":"t1",'
-                '"usage":{"output_tokens":120}}}',
+                '"payload":{"id":"child","parent_thread_id":"root",'
+                '"thread_source":"user"}}',
+                # 用户消息不是模型输出，不能当成本条响应的起点。
+                '{"timestamp":"2026-10-30T02:00:41Z","type":"response_item",'
+                '"payload":{"type":"message","role":"user",'
+                '"internal_chat_message_metadata_passthrough":'
+                '{"create_time":%.3f}}}' % (base - 100.0),
+                # 工具调用是模型输出，create_time 在本条响应起点（base+1）。
+                '{"timestamp":"2026-10-30T02:00:42Z","type":"response_item",'
+                '"payload":{"type":"custom_tool_call","input":"x",'
+                '"internal_chat_message_metadata_passthrough":'
+                '{"turn_id":"t1","create_time":%.3f}}}' % (base + 1.0),
+                '{"timestamp":"2026-10-30T02:00:44Z","type":"event_msg",'
+                '"payload":{"type":"item_completed","turn_id":"t1",'
+                '"item":{"type":"Reasoning"},"started_at_ms":%d,'
+                '"completed_at_ms":%d}}' % ((base + 2.0) * 1000,
+                                            (base + 2.5) * 1000),
+                # 工具执行耗时不算模型生成时长。
                 '{"timestamp":"2026-10-30T02:00:45Z","type":"event_msg",'
                 '"payload":{"type":"item_completed","turn_id":"t1",'
-                '"item":{"type":"Reasoning"},"started_at_ms":1000,"completed_at_ms":3000}}',
-                '{"timestamp":"2026-10-30T02:00:46Z","type":"event_msg",'
-                '"payload":{"type":"item_completed","turn_id":"t1",'
-                '"item":{"type":"CommandExecution"},"started_at_ms":3000,"completed_at_ms":9000}}',
+                '"item":{"type":"CommandExecution"},"started_at_ms":1000,'
+                '"completed_at_ms":9000}}',
+                '{"timestamp":"2026-10-30T02:00:46Z","type":"response_item",'
+                '"payload":{"type":"message","role":"assistant",'
+                '"internal_chat_message_metadata_passthrough":'
+                '{"create_time":%.3f}}}' % (base + 3.0),
+                '{"timestamp":"2026-10-30T02:00:47Z","type":"token_usage_record",'
+                '"payload":{"thread_id":"child","turn_id":"t1",'
+                '"usage":{"output_tokens":120}}}',
                 '{"timestamp":"2026-10-30T02:00:47Z","type":"event_msg",'
                 '"payload":{"type":"token_count","info":{'
                 '"total_token_usage":{"input_tokens":300,"cached_input_tokens":200,'
@@ -70,9 +92,12 @@ class TestSessionTotals(unittest.TestCase):
             ]), encoding="utf-8")
             s = session_totals(f, since_ts=0)
             self.assertEqual((s.thread_id, s.parent_id), ("child", "root"))
-            self.assertEqual(s.token_recs, [(s.token_recs[0][0], "t1", 120)])
-            self.assertEqual(len(s.model_items), 1)
-            self.assertAlmostEqual(s.model_items[0][2], 2.0)
+            self.assertEqual(s.thread_source, "user")
+            self.assertEqual(len(s.token_recs), 1)
+            ts_rec, turn, out, secs = s.token_recs[0]
+            self.assertAlmostEqual(ts_rec, record_ts, places=3)
+            self.assertEqual((turn, out), ("t1", 120))
+            self.assertAlmostEqual(secs, 5.0, places=3)
             # output_tokens 已含 reasoning_output_tokens
             self.assertEqual(len(s.count_samples), 1)
             ts, pct, resets, inp, cached, out = s.count_samples[0]
@@ -82,29 +107,69 @@ class TestSessionTotals(unittest.TestCase):
         now = 100_000.0
         root = SessionTokens(
             end_ts=now, resets_at=None, pct_end=None, thread_id="root",
-            token_recs=[(now - 600, "t1", 900)],
-            model_items=[(now - 600, "t1", 30.0)],
+            token_recs=[(now - 600, "t1", 900, 30.0)],
         )
         child = SessionTokens(
             end_ts=now, resets_at=None, pct_end=None, thread_id="child",
             parent_id="root",
-            token_recs=[(now - 300, "t2", 600)],
-            model_items=[(now - 300, "t2", 15.0)],
+            token_recs=[(now - 300, "t2", 600, 15.0)],
         )
         other = SessionTokens(
             end_ts=now, resets_at=None, pct_end=None, thread_id="other",
-            token_recs=[(now - 600, "t3", 300)],
-            model_items=[(now - 600, "t3", 30.0)],
+            token_recs=[(now - 600, "t3", 300, 30.0)],
         )
         old = SessionTokens(
             end_ts=now, resets_at=None, pct_end=None, thread_id="root",
-            token_recs=[(now - 7200, "t0", 9999)],
-            model_items=[(now - 7200, "t0", 9999.0)],
+            token_recs=[(now - 7200, "t0", 9999, 9999.0)],
         )
         stats = inference_stats([root, child, other, old], window_min=60, now=now)
-        # root 对话：1500 tok / 45 s = 33.3；other：300 / 30 = 10；再对 2 个对话取平均
+        # root 对话：1500 tok / 45 s = 33.3；other：300 / 30 = 10；再对 2 个对话取中位
         self.assertEqual(stats["convs"], 2)
         self.assertAlmostEqual(stats["rate"], (1500 / 45 + 10) / 2)
+
+    def test_inference_stats_skips_short_samples_and_uses_median(self):
+        now = 100_000.0
+        def sess(name, out, secs):
+            return SessionTokens(
+                end_ts=now, resets_at=None, pct_end=None, thread_id=name,
+                token_recs=[(now - 60, name, out, secs)],
+            )
+        short = sess("short", 586, 0.6)       # 0.6s 的短样本应剔除
+        a = sess("a", 800, 10.0)              # 80
+        b = sess("b", 2400, 24.0)             # 100
+        c = sess("c", 900, 6.0)               # 150
+        stats = inference_stats([short, a, b, c], window_min=60, now=now)
+        self.assertEqual(stats["convs"], 3)
+        self.assertAlmostEqual(stats["rate"], 100.0)  # 中位，而非均值 110
+        only_short = inference_stats([short], window_min=60, now=now)
+        self.assertIsNone(only_short["rate"])
+
+    def test_inference_stats_excludes_guardian_review(self):
+        """内部安全复核是 codex-auto-review，不能混进主模型速度。"""
+        now = 100_000.0
+        root = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="root",
+            thread_source="user",
+            token_recs=[(now - 60, "t1", 600, 10.0)],
+        )
+        guardian = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="review",
+            parent_id="root", thread_source="guardian_review",
+            token_recs=[(now - 60, "t9", 5000, 10.0)],
+        )
+        stats = inference_stats([root, guardian], window_min=60, now=now)
+        self.assertEqual(stats["convs"], 1)
+        self.assertAlmostEqual(stats["rate"], 60.0)
+        self.assertEqual(stats["out"], 600)
+        self.assertAlmostEqual(stats["secs"], 10.0)
+
+    def test_inference_stats_skips_samples_without_duration(self):
+        now = 100_000.0
+        s = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="root",
+            token_recs=[(now - 60, "t1", 800, 0.0), (now - 60, "t1", 0, 5.0)],
+        )
+        self.assertIsNone(inference_stats([s], window_min=60, now=now)["rate"])
 
     def test_inference_stats_empty(self):
         self.assertEqual(inference_stats([], now=100.0)["rate"], None)
@@ -125,7 +190,7 @@ class TestSessionTotals(unittest.TestCase):
             self.assertEqual(ss[0].total, 550)
 
 
-class TestFitAndUsage(unittest.TestCase):
+class TestMarginalAndUsage(unittest.TestCase):
     def _sess(self, pct, total, resets=1000, end_ts=1.0):
         return SessionTokens(end_ts=end_ts, resets_at=resets, pct_end=pct,
                              input_t=total // 2, cached_t=total // 4,
@@ -139,29 +204,70 @@ class TestFitAndUsage(unittest.TestCase):
         return SessionTokens(end_ts=float(start + len(rows) - 1), resets_at=resets,
                              pct_end=pairs[-1][1], count_samples=rows)
 
-    def test_fit_linear(self):
-        # 累计 2M→2%，4M→4%，8M→8%：1% ≈ 1M token
-        s = self._samples([(2_000_000, 2), (2_000_000, 4), (4_000_000, 8)])
-        self.assertAlmostEqual(fit_tokens_per_pct([s]), 1_000_000, delta=1_000)
+    def test_last_one_percent_uniform(self):
+        # 每 1% 都消耗 1M token
+        s = self._samples([(1_000_000, 0), (1_000_000, 1), (1_000_000, 2),
+                           (1_000_000, 3), (1_000_000, 4)])
+        r = marginal_token_stats([s])
+        self.assertAlmostEqual(r["last"], 1_000_000, delta=1)
+        self.assertAlmostEqual(r["median"], 1_000_000, delta=1)
 
-    def test_fit_needs_samples(self):
-        self.assertIsNone(fit_tokens_per_pct([self._samples([(100, 1)])]))
-        self.assertIsNone(fit_tokens_per_pct(
-            [self._samples([(100, 1), (100, 1.5), (100, 1.8)])]))  # 跨度 < 2%
+    def test_last_one_percent_nonuniform(self):
+        s = self._samples([(500_000, 0), (1_500_000, 1), (500_000, 2),
+                           (2_500_000, 3), (1_000_000, 4)])
+        r = marginal_token_stats([s])
+        # 最近 1%（3→4）是 1M；近 4 个 1% 为 1M / 2.5M / 0.5M / 1.5M
+        self.assertAlmostEqual(r["last"], 1_000_000, delta=1)
+        self.assertAlmostEqual(r["median"], 1_250_000, delta=1)
 
-    def test_fit_uses_latest_window(self):
-        """旧周期样本不参与新周期的换算。"""
-        old = self._samples([(1_000_000, 1), (1_000_000, 2), (1_000_000, 3)],
-                            resets=1000)
-        new = self._samples([(4_000_000, 2), (4_000_000, 4), (8_000_000, 8)],
+    def test_needs_one_percent_span(self):
+        self.assertIsNone(marginal_token_stats(
+            [self._samples([(100, 0), (100, 0.5), (100, 0.8)])]))
+
+    def test_uses_latest_window(self):
+        old = self._samples([(1_000_000, 0), (1_000_000, 1), (1_000_000, 2)],
+                            resets=1000, start=1)
+        new = self._samples([(2_000_000, 0), (2_000_000, 1), (2_000_000, 2)],
                             resets=2000, start=10)
-        self.assertAlmostEqual(fit_tokens_per_pct([old, new]), 2_000_000, delta=1_000)
+        r = marginal_token_stats([old, new])
+        self.assertAlmostEqual(r["last"], 2_000_000, delta=1)
 
-    def test_fit_merges_reset_jitter(self):
-        """同一周期的 resets_at 抖动几秒应合并。"""
-        a = self._samples([(2_000_000, 2), (2_000_000, 4)], resets=1000, start=1)
-        b = self._samples([(4_000_000, 8)], resets=1005, start=3)
-        self.assertAlmostEqual(fit_tokens_per_pct([a, b]), 1_000_000, delta=1_000)
+    def test_merges_reset_jitter(self):
+        a = self._samples([(1_000_000, 0), (1_000_000, 1)], resets=1000, start=1)
+        b = self._samples([(1_000_000, 2)], resets=1005, start=3)
+        r = marginal_token_stats([a, b])
+        self.assertAlmostEqual(r["last"], 1_000_000, delta=1)
+
+    def test_small_drop_is_treated_as_jitter(self):
+        s = self._samples([(1_000_000, 0), (1_000_000, 1), (1_000_000, 2),
+                           (1_000_000, 1.5), (1_000_000, 3)])
+        r = marginal_token_stats([s])
+        # 1.5% 的回落不另起一段；[2,3] 区间含回落期间和跨到 3 的两次调用
+        self.assertAlmostEqual(r["last"], 2_000_000, delta=1)
+
+    def test_series_across_windows(self):
+        old = self._samples([(1_000_000, 0), (1_000_000, 1), (1_000_000, 2),
+                             (1_000_000, 3)], resets=1000, start=1)
+        new = self._samples([(2_000_000, 0), (2_000_000, 1), (2_000_000, 2)],
+                            resets=2000, start=10)
+        series = marginal_series([old, new], limit=100)
+        self.assertEqual([round(x["v"] / 1e6) for x in series], [1, 1, 1, 2, 2])
+        self.assertEqual([x["w"] for x in series], [1, 1, 1, 2, 2])
+
+    def test_series_skips_partial_buckets(self):
+        s = self._samples([(1_000_000, 0), (1_000_000, 1), (1_000_000, 2.4)])
+        series = marginal_series([s])
+        self.assertEqual(len(series), 2)  # 0→1、1→2；2→3 尚未走完
+
+    def test_series_joins_mid_window(self):
+        s = self._samples([(1_000_000, 1), (1_000_000, 2), (1_000_000, 3)])
+        series = marginal_series([s])
+        self.assertEqual(len(series), 2)  # 0→1 是残缺区间，跳过
+
+    def test_series_limit(self):
+        vals = [(1_000_000, p) for p in range(6)]
+        series = marginal_series([self._samples(vals)], limit=3)
+        self.assertEqual(len(series), 3)
 
     def test_window_usage_filters(self):
         ss = [self._sess(2, 100, end_ts=10), self._sess(2, 50, end_ts=20)]

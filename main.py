@@ -14,8 +14,8 @@ from PySide6.QtWidgets import QApplication
 
 from config import POLL_INTERVAL_SEC, RUN_LOG
 from tokens import (
-    cache_hit_rate, fit_tokens_per_pct, inference_stats, refresh as refresh_tokens,
-    window_usage,
+    cache_hit_rate, inference_stats, marginal_series, marginal_token_stats,
+    refresh as refresh_tokens, window_usage,
 )
 from usage import CodexAuthError, UsageSnapshot, fetch_usage
 from widget import QuotaWidget
@@ -62,12 +62,15 @@ def _collect_tokens(widget: QuotaWidget, snap: UsageSnapshot) -> None:
             window_start = time.time() - 7 * 86400
         in_t, cached, out = window_usage(sessions, window_start)
         speed = inference_stats(sessions, window_min=60.0)
+        marginal = marginal_token_stats(sessions)
         widget.submit_tokens({
             "in_t": in_t,
             "cached": cached,
             "out": out,
             "hit_rate": cache_hit_rate(in_t, cached),
-            "per_pct": fit_tokens_per_pct(sessions),
+            "per_pct_last": marginal["last"] if marginal else None,
+            "per_pct_med": marginal["median"] if marginal else None,
+            "eq_series": marginal_series(sessions, limit=100),
             "speed": speed["rate"],
             "speed_convs": speed["convs"],
         })

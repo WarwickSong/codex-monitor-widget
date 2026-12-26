@@ -2,24 +2,26 @@
 from __future__ import annotations
 
 import ctypes
+import statistics
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import (
-    QEasingCurve, QPoint, QPointF, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QIcon, QPainter, QPen, QRadialGradient,
+    QBrush, QColor, QDesktopServices, QIcon, QLinearGradient, QPainter,
+    QPainterPath, QPen, QRadialGradient,
 )
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-    QMenu, QProgressBar, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QMenu, QProgressBar, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from config import (
     COLOR_AMBER, COLOR_GREEN, COLOR_RED, COLLAPSED_H, EXPAND_MS,
-    PANEL_H, PANEL_W, USAGE_PAGE,
+    PANEL_W, USAGE_PAGE,
 )
 from forecast import Forecast, forecast
 from history import append_sample, load_samples, load_settings, save_settings
@@ -185,6 +187,95 @@ class PinButton(QWidget):
         p.drawLine(QPointF(9.0, 9.5), QPointF(9.0, 14.0))
 
 
+class Sparkline(QWidget):
+    """最近若干 1% 的 token 曲线：细线 + 渐变面积 + 中位虚线 + 周分界。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(30)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._vals: list = []
+        self._wins: list = []
+        self.hide()
+
+    def set_series(self, series: list) -> None:
+        self._vals = [float(x.get("v", 0)) for x in series]
+        self._wins = [x.get("w") for x in series]
+        self.setVisible(len(self._vals) >= 2)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if len(self._vals) < 2:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(1.0, 2.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 4.0))
+        vals = self._vals
+        vmin, vmax = min(vals), max(vals)
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+
+        def y_of(v: float) -> float:
+            return r.bottom() - (v - vmin) / (vmax - vmin) * r.height()
+
+        # 中位数虚线
+        med = statistics.median(vals)
+        p.setPen(QPen(QColor(255, 255, 255, 34), 1.0, Qt.DashLine))
+        p.drawLine(QPointF(r.left(), y_of(med)), QPointF(r.right(), y_of(med)))
+
+        # 周分界
+        p.setPen(QPen(QColor(255, 255, 255, 26), 1.0, Qt.DotLine))
+        n = len(vals)
+        for i in range(1, n):
+            if self._wins[i] != self._wins[i - 1]:
+                x = r.left() + i / (n - 1) * r.width()
+                p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+
+        path = QPainterPath()
+        for i, v in enumerate(vals):
+            x = r.left() + i / (n - 1) * r.width()
+            pt = QPointF(x, y_of(v))
+            if i == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+
+        area = QPainterPath(path)
+        area.lineTo(r.right(), r.bottom())
+        area.lineTo(r.left(), r.bottom())
+        area.closeSubpath()
+        grad = QLinearGradient(0.0, r.top(), 0.0, r.bottom())
+        grad.setColorAt(0.0, QColor(52, 211, 153, 62))
+        grad.setColorAt(1.0, QColor(52, 211, 153, 0))
+        p.fillPath(area, grad)
+
+        pen = QPen(QColor(COLOR_GREEN), 1.4)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.drawPath(path)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(COLOR_GREEN))
+        p.drawEllipse(QPointF(r.right(), y_of(vals[-1])), 2.2, 2.2)
+
+
+class PanelPopup(QFrame):
+    """独立展开面板：悬浮条不动，面板在屏幕可用空间内展开。"""
+
+    def __init__(self, owner, flags) -> None:
+        super().__init__(None, flags)
+        self._owner = owner
+
+    def enterEvent(self, event) -> None:
+        self._owner._collapse_timer.stop()
+        self._owner._expand()
+
+    def leaveEvent(self, event) -> None:
+        self._owner._collapse_timer.start()
+
+
 def _fmt_countdown(resets_ts) -> str:
     if not resets_ts:
         return "重置时间未知"
@@ -213,16 +304,16 @@ class QuotaWidget(QWidget):
         self._press_pos = None
         self._dragging = False
         self.refresh_callback = None  # main 注入：立即刷新
-        self._build_ui()
-        self._build_tray()
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(EXPAND_MS)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._anim.valueChanged.connect(self._on_size_anim)
         self._collapse_timer = QTimer(self)
         self._collapse_timer.setSingleShot(True)
         self._collapse_timer.setInterval(250)
         self._collapse_timer.timeout.connect(self._try_collapse)
+        self._build_ui()
+        self._build_tray()
+        self._popup_anim = QPropertyAnimation(self.popup, b"windowOpacity", self)
+        self._popup_anim.setDuration(EXPAND_MS)
+        self._popup_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._popup_anim.finished.connect(self._on_popup_faded)
         self.updated.connect(self._on_snapshot)
         self.tokens_updated.connect(self._on_tokens)
         self._restore_pos()
@@ -264,12 +355,30 @@ class QuotaWidget(QWidget):
         row.addWidget(self.bar_days, 0, Qt.AlignVCenter)
         row.addWidget(self.pin, 0, Qt.AlignVCenter)
         lay.addWidget(self.bar_row)
+        self.setGeometry(self.x(), self.y(), self._bar_width(), COLLAPSED_H)
+        self._build_popup()
 
-        # —— 展开面板 ——
-        self.panel = QFrame(objectName="panel")
-        lay.addWidget(self.panel)
-        pl = QVBoxLayout(self.panel)
-        pl.setContentsMargins(4, 6, 4, 4)
+    def _build_popup(self) -> None:
+        flags = Qt.Tool | Qt.FramelessWindowHint
+        if self._pinned:
+            flags |= Qt.WindowStaysOnTopHint
+        self.popup = PanelPopup(self, flags)
+        self.popup.setAttribute(Qt.WA_TranslucentBackground)
+        self.popup.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.popup.setFixedWidth(PANEL_W)
+        outer = QVBoxLayout(self.popup)
+        outer.setContentsMargins(0, 0, 0, 0)
+        shell = QFrame(self.popup, objectName="shell")
+        shell.setStyleSheet(SHELL_QSS)
+        shadow = QGraphicsDropShadowEffect(shell)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 7)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        shell.setGraphicsEffect(shadow)
+        outer.addWidget(shell)
+
+        pl = QVBoxLayout(shell)
+        pl.setContentsMargins(12, 10, 12, 12)
         pl.setSpacing(8)
 
         header = QVBoxLayout()
@@ -291,17 +400,24 @@ class QuotaWidget(QWidget):
         self.progress.setRange(0, 100)
         pl.addWidget(self.progress)
 
-        # 2×2 卡片网格：上排预估、下排 token 视角（仅展开时可见，折叠条不变）
+        # 2×2 卡片网格：上排预估、下排 token 视角
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         self.wd_card = self._make_card("工作日节奏")
         self.ed_card = self._make_card("每天都在用")
+        self.wd_card.setToolTip("按周一至周五全天 24 小时估算；周末不计")
+        self.ed_card.setToolTip("按每天 24 小时估算，含周末")
         row1.addWidget(self.wd_card)
         row1.addWidget(self.ed_card)
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self.tok_card = self._make_card("本周期 Token")
         self.eq_card = self._make_card("套餐换算 · 实测")
+        self.eq_card.setToolTip("最近 1%：used% 从当前值减 1 到当前值实际消耗的 token"
+                                "（含缓存输入与推理）；曲线为最近最多 100 个完整 1%，"
+                                "虚线为整体中位，点线为额度周分界")
+        self.eq_spark = Sparkline()
+        self.eq_card.layout().addWidget(self.eq_spark)
         row2.addWidget(self.tok_card)
         row2.addWidget(self.eq_card)
         grid = QVBoxLayout()
@@ -315,13 +431,14 @@ class QuotaWidget(QWidget):
         self.extra.setWordWrap(True)
         self.footer.setWordWrap(True)
         self.extra.setToolTip(
-            "近 1 小时推理吞吐：输出 token（含推理）÷ 模型生成时长，"
-            "不含工具等待与挂机；多对话时按对话取平均")
+            "近 1 小时推理吞吐：每次模型响应的输出 token（含推理、正文和工具调用参数）"
+            "÷ 从首个输出项到响应结束的生成时长；不含工具执行与挂机；"
+            "排除内部安全复核模型；多对话取中位，生成不足 3 秒的短对话不计")
         pl.addWidget(self.extra)
         pl.addWidget(self.footer)
 
-        self.panel.hide()
-        self.setGeometry(self.x(), self.y(), self._bar_width(), COLLAPSED_H)
+        self.popup.adjustSize()
+        self.popup.hide()
 
     def _make_card(self, title: str) -> QFrame:
         card = QFrame(objectName="card")
@@ -330,6 +447,7 @@ class QuotaWidget(QWidget):
         v.setSpacing(3)
         v.addWidget(QLabel(title, objectName="card_title"))
         card.main_label = QLabel("--", objectName="card_main")
+        card.main_label.setWordWrap(True)
         card.sub_label = QLabel("", objectName="card_sub")
         card.sub_label.setWordWrap(True)
         v.addWidget(card.main_label)
@@ -380,6 +498,8 @@ class QuotaWidget(QWidget):
             self.raise_()
             self._apply_pin()
         else:
+            self._expanded = False
+            self.popup.hide()
             self.hide()
 
     def _refresh(self) -> None:
@@ -401,12 +521,14 @@ class QuotaWidget(QWidget):
             self.move(self._clamp_pos(QPoint(int(pos[0]), int(pos[1]))))
         else:
             g = QApplication.primaryScreen().availableGeometry()
-            self.move(g.right() - 160, g.bottom() - 80)
+            self.move(self._clamp_pos(QPoint(g.right() - self._bar_width() - 16,
+                                             g.bottom() - 80)))
 
     def closeEvent(self, event) -> None:
         settings = load_settings()
         settings["pos"] = [self.x(), self.y()]
         save_settings(settings)
+        self.popup.close()
         super().closeEvent(event)
 
     # ---- 置顶开关 ----
@@ -422,12 +544,15 @@ class QuotaWidget(QWidget):
 
     def _apply_pin(self) -> None:
         """用原生 API 切换 Z 序，避免 setWindowFlag 重新 show 造成闪动。"""
-        ctypes.windll.user32.SetWindowPos(
-            ctypes.c_void_p(int(self.winId())),
-            ctypes.c_void_p(-1 if self._pinned else -2),  # TOPMOST / NOTOPMOST
-            0, 0, 0, 0,
-            0x0001 | 0x0002 | 0x0010,  # NOSIZE | NOMOVE | NOACTIVATE
-        )
+        for win in (self, getattr(self, "popup", None)):
+            if win is None:
+                continue
+            ctypes.windll.user32.SetWindowPos(
+                ctypes.c_void_p(int(win.winId())),
+                ctypes.c_void_p(-1 if self._pinned else -2),  # TOPMOST / NOTOPMOST
+                0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0010,  # NOSIZE | NOMOVE | NOACTIVATE
+            )
 
     # ---- 展开 / 收起 ----
     def enterEvent(self, event) -> None:
@@ -437,37 +562,54 @@ class QuotaWidget(QWidget):
         self._collapse_timer.start()
 
     def _expand(self) -> None:
-        if self._expanded:
-            return
-        self._expanded = True
         self._collapse_timer.stop()
-        self.panel.show()
-        self._start_anim(1.0)
+        self._expanded = True
+        self._place_popup()
+        if self.popup.isHidden():
+            self.popup.setWindowOpacity(0.0)
+            self.popup.show()
+            self.popup.adjustSize()
+            self._place_popup()
+        self._fade_popup(1.0)
         self.raise_()
+        self.popup.raise_()
 
     def _try_collapse(self) -> None:
-        if self.underMouse() or not self._expanded:
+        if not self._expanded:
+            return
+        if self.underMouse() or self.popup.underMouse():
             return
         self._expanded = False
-        self.panel.hide()
-        self._start_anim(0.0)
+        self._fade_popup(0.0)
 
-    def _start_anim(self, end: float) -> None:
-        geo = self.geometry()
-        screen = QApplication.primaryScreen().availableGeometry()
-        x = max(screen.left(), min(geo.x(), screen.right() - PANEL_W + 1))
-        self._anchor = (x, geo.y())
-        self._anim.stop()
-        self._anim.setStartValue(1.0 - end)
-        self._anim.setEndValue(end)
-        self._anim.start()
+    def _fade_popup(self, target: float) -> None:
+        self._popup_anim.stop()
+        self._popup_anim.setStartValue(self.popup.windowOpacity())
+        self._popup_anim.setEndValue(target)
+        self._popup_anim.start()
 
-    def _on_size_anim(self, v) -> None:
-        p = float(v)
-        wc = self._bar_width()
-        w = int(wc + (PANEL_W - wc) * p)
-        h = int(COLLAPSED_H + (PANEL_H - COLLAPSED_H) * p)
-        self.setGeometry(self._anchor[0], self._anchor[1], w, h)
+    def _on_popup_faded(self) -> None:
+        if not self._expanded:
+            self.popup.hide()
+
+    def _place_popup(self) -> None:
+        """悬浮条不动；面板优先放下方，空间不够就放上方，并限制在屏幕内。"""
+        self.popup.adjustSize()
+        pw, ph = self.popup.width(), self.popup.height()
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        g = screen.availableGeometry()
+        bar = self.geometry()
+
+        x = bar.left()
+        if x + pw > g.right() + 1:
+            x = bar.right() - pw + 1
+        x = max(g.left(), min(x, g.right() - pw + 1))
+
+        y = bar.bottom() + 4
+        if y + ph > g.bottom() + 1:
+            y = bar.top() - ph - 4
+        y = max(g.top(), min(y, g.bottom() - ph + 1))
+        self.popup.move(x, y)
 
     # ---- 拖动 / 点击 / 菜单 ----
     def mousePressEvent(self, e) -> None:
@@ -482,8 +624,9 @@ class QuotaWidget(QWidget):
         delta = e.globalPosition().toPoint() - gpos
         if self._dragging or delta.manhattanLength() > 4:
             self._dragging = True
-            self._anim.stop()
             self.move(self._clamp_pos(origin + delta))
+            if self._expanded:
+                self._place_popup()
 
     def mouseReleaseEvent(self, e) -> None:
         if e.button() == Qt.LeftButton and not self._dragging:
@@ -538,6 +681,7 @@ class QuotaWidget(QWidget):
             self.tok_card.main_label.setText("扫描中…")
             self.tok_card.main_label.setStyleSheet(f"color: {TEXT_MAIN};")
             self.tok_card.sub_label.setText("")
+            self.eq_spark.hide()
             return
         hit = t.get("hit_rate")
         if hit is None:
@@ -550,16 +694,20 @@ class QuotaWidget(QWidget):
         self.tok_card.sub_label.setText(
             f"入 {fmt_tok(t['in_t'])} · 缓存 {fmt_tok(t['cached'])} · 出 {fmt_tok(t['out'])}"
         )
-        per_pct = t.get("per_pct")
+        last = t.get("per_pct_last")
+        med = t.get("per_pct_med")
         self.eq_card.main_label.setStyleSheet(f"color: {TEXT_MAIN};")
-        if per_pct:
-            self.eq_card.main_label.setText(f"1% ≈ {fmt_tok(per_pct)}")
-            self.eq_card.sub_label.setText(
-                f"剩余 ≈ {fmt_tok(per_pct * remain)} · 周期 ≈ {fmt_tok(per_pct * 100)}"
-            )
+        if last:
+            self.eq_card.main_label.setText(f"最近 1% ≈ {fmt_tok(last)}")
+            sub = []
+            if med:
+                sub.append(f"近8%中位 {fmt_tok(med)}")
+            sub.append(f"剩余 ≈ {fmt_tok((med or last) * remain)}")
+            self.eq_card.sub_label.setText(" · ".join(sub))
         else:
-            self.eq_card.main_label.setText("积累中")
-            self.eq_card.sub_label.setText("多用几轮自动校准")
+            self.eq_card.main_label.setText("校准中")
+            self.eq_card.sub_label.setText("等 used% 走过 1 个点")
+        self.eq_spark.set_series(t.get("eq_series") or [])
 
     def _set_collapsed(self, color: str, main: str, days: str, progress: int) -> None:
         self.dot.set_color(color)
@@ -628,8 +776,11 @@ class QuotaWidget(QWidget):
         ts = datetime.fromtimestamp(snap.fetched_at).strftime("%H:%M")
         err_txt = (snap.error[:60] + "…") if snap.error and len(snap.error) > 60 else (snap.error or "")
         self.footer.setText(f"更新 {ts}" + (f" · {err_txt}" if err_txt else ""))
-        if not self._expanded:
-            self.setGeometry(self.x(), self.y(), self._bar_width(), COLLAPSED_H)
+        w = self._bar_width()
+        if self.width() != w:
+            self.resize(w, COLLAPSED_H)
+        if self._expanded:
+            self._place_popup()
 
     def _fill_card(self, card, sc, remaining_h: float, unit: str, tag: str) -> None:
         sub = ""

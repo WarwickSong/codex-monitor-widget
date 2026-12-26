@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import statistics
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -31,8 +33,8 @@ class SessionTokens:
     output_t: int = 0             # 输出（含 reasoning）
     thread_id: Optional[str] = None
     parent_id: Optional[str] = None
-    token_recs: list = field(default_factory=list)   # (ts, turn_id, output_tokens)
-    model_items: list = field(default_factory=list)  # (end_ts, turn_id, 秒)
+    thread_source: Optional[str] = None
+    token_recs: list = field(default_factory=list)   # (ts, turn_id, output_tokens, 响应生成秒数)
     count_samples: list = field(default_factory=list)  # (ts, pct, resets_at, 输入, 缓存, 输出)
 
     @property
@@ -73,13 +75,27 @@ def _parse_count_line(line: str):
         return None
 
 
+_RESPONSE_START_TYPES = {
+    "reasoning", "custom_tool_call", "function_call", "local_shell_call",
+    "web_search_call", "compaction",
+}
+_ITEM_COMPLETED_START_TYPES = {"Reasoning", "AgentMessage", "ContextCompaction"}
+
+
 def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]:
-    """一个 rollout 文件 → 会话汇总 + 近期逐次输出与模型生成时长。"""
+    """一个 rollout 文件 → 会话汇总 + 近期逐次输出与响应生成时长。
+
+    每个 token_usage_record 对应一次模型响应。响应的起点取该响应里最早的
+    输出项：response_item 的 create_time，或 item_completed 的 started_at_ms。
+    终点是 token_usage_record 的 timestamp，两者之差就是这条响应的生成时长。
+    """
     first = last = None
     thread_id = parent_id = None
+    thread_source = None
     token_recs: list = []
-    model_items: list = []
     count_samples: list = []
+    pending_starts: list = []
+    last_usage_ts: Optional[float] = None
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -93,10 +109,33 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                     pay = evt.get("payload") or {}
                     thread_id = pay.get("id") or thread_id
                     parent_id = pay.get("parent_thread_id") or parent_id
+                    thread_source = pay.get("thread_source") or thread_source
                     src = pay.get("source")
                     if isinstance(src, dict):
                         spawn = (src.get("subagent") or {}).get("thread_spawn") or {}
                         parent_id = parent_id or spawn.get("parent_thread_id")
+                    continue
+                if '"response_item"' in line:
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if evt.get("type") != "response_item":
+                        continue
+                    pay = evt.get("payload") or {}
+                    typ = pay.get("type")
+                    if typ == "message":
+                        if pay.get("role") != "assistant":
+                            continue
+                    elif typ not in _RESPONSE_START_TYPES:
+                        continue
+                    meta = pay.get("internal_chat_message_metadata_passthrough") or {}
+                    created = meta.get("create_time")
+                    if isinstance(created, (int, float)):
+                        created = float(created)
+                        if created > 1e11:  # 个别日志用毫秒
+                            created /= 1000.0
+                        pending_starts.append(created)
                     continue
                 if '"token_usage_record"' in line:
                     try:
@@ -106,12 +145,21 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                     if evt.get("type") != "token_usage_record":
                         continue
                     ts = _evt_ts(evt)
-                    if ts is None or ts < since_ts:
+                    if ts is None:
                         continue
                     pay = evt.get("payload") or {}
                     usage = pay.get("usage") or {}
-                    token_recs.append(
-                        (ts, pay.get("turn_id") or "", int(usage.get("output_tokens", 0))))
+                    starts = [
+                        t for t in pending_starts
+                        if (last_usage_ts is None or t >= last_usage_ts) and t <= ts
+                    ]
+                    secs = ts - min(starts) if starts else 0.0
+                    pending_starts.clear()
+                    last_usage_ts = ts
+                    if ts >= since_ts and secs > 0:
+                        token_recs.append((
+                            ts, pay.get("turn_id") or "",
+                            int(usage.get("output_tokens", 0)), secs))
                     thread_id = thread_id or pay.get("thread_id")
                     continue
                 if '"item_completed"' in line:
@@ -122,16 +170,12 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                     pay = evt.get("payload") or {}
                     if pay.get("type") != "item_completed":
                         continue
-                    if (pay.get("item") or {}).get("type") not in ("Reasoning", "AgentMessage"):
+                    if (pay.get("item") or {}).get("type") not in _ITEM_COMPLETED_START_TYPES:
                         continue
-                    started, done = pay.get("started_at_ms"), pay.get("completed_at_ms")
-                    if not (started and done and done > started):
+                    started = pay.get("started_at_ms")
+                    if not started:
                         continue
-                    end_ts = done / 1000.0
-                    if end_ts < since_ts:
-                        continue
-                    model_items.append(
-                        (end_ts, pay.get("turn_id") or "", (done - started) / 1000.0))
+                    pending_starts.append(started / 1000.0)
                     continue
                 parsed = _parse_count_line(line)
                 if parsed is None:
@@ -164,8 +208,8 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
         output_t=int(total.get("output_tokens", 0)),
         thread_id=thread_id,
         parent_id=parent_id,
+        thread_source=thread_source,
         token_recs=token_recs,
-        model_items=model_items,
         count_samples=count_samples,
     )
 
@@ -220,12 +264,19 @@ def cache_hit_rate(in_: int, cached: int) -> Optional[float]:
     return cached / denom if denom else None
 
 
+MIN_RATE_SECS = 3.0   # 生成时长太短的样本不足以代表稳定速率
+MIN_RATE_OUT = 100    # 输出太少时噪声大
+
+
 def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
                     now: Optional[float] = None) -> dict:
-    """近 N 分钟的推理吞吐：按根对话汇总输出 token ÷ 模型生成时长，再对对话取平均。
+    """近 N 分钟的推理吞吐：按根对话汇总输出 token ÷ 响应生成时长。
 
-    子代理线程归入其父对话；分母只含 Reasoning/AgentMessage 的生成时长，
-    不含工具执行、请求等待和挂机时间。
+    输出 token 与生成时长都按完整的模型响应统计：包含推理、正文、工具调用
+    参数和上下文压缩，不再只拿正文/推理的时长去配全部输出。内部安全复核
+    （thread_source=guardian_review，另一个模型 codex-auto-review）不计入。
+    普通子代理线程仍归入其父对话。剔除生成不足 3 秒或输出不足 100 token
+    的短对话，并对有效对话取中位数，避免单次短响应把速率拉爆。
     """
     now = time.time() if now is None else now
     cut = now - window_min * 60
@@ -238,33 +289,26 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
             thread = parent[thread]
         return thread
 
-    turns: dict[tuple, list] = {}  # (thread, turn) -> [输出 token, 生成秒数]
+    convs: dict[str, list] = {}  # 根对话 -> [输出 token, 响应生成秒数]
     for s in sessions:
-        for ts, turn_id, out in s.token_recs:
-            if ts < cut:
-                continue
-            d = turns.setdefault((s.thread_id, turn_id), [0, 0.0])
-            d[0] += out
-        for end_ts, turn_id, secs in s.model_items:
-            if end_ts < cut:
-                continue
-            d = turns.setdefault((s.thread_id, turn_id), [0, 0.0])
-            d[1] += secs
-
-    convs: dict[str, list] = {}  # 根对话 -> [输出 token, 生成秒数]
-    for (thread, _), (out, secs) in turns.items():
-        r = root(thread)
-        if not r or out <= 0 or secs <= 0:
+        if s.thread_source == "guardian_review":
             continue
-        c = convs.setdefault(r, [0, 0.0])
-        c[0] += out
-        c[1] += secs
+        r = root(s.thread_id)
+        if not r:
+            continue
+        for ts, _turn_id, out, secs in s.token_recs:
+            if ts < cut or out <= 0 or secs <= 0:
+                continue
+            c = convs.setdefault(r, [0, 0.0])
+            c[0] += out
+            c[1] += secs
 
-    rates = [out / secs for out, secs in convs.values() if secs > 0]
+    rates = [out / secs for out, secs in convs.values()
+             if secs >= MIN_RATE_SECS and out >= MIN_RATE_OUT]
     if not rates:
         return {"rate": None, "convs": 0}
     return {
-        "rate": sum(rates) / len(rates),
+        "rate": statistics.median(rates),
         "convs": len(rates),
         "out": sum(out for out, _ in convs.values()),
         "secs": sum(secs for _, secs in convs.values()),
@@ -272,77 +316,108 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
     }
 
 
-def fit_tokens_per_pct(sessions: list[SessionTokens]) -> Optional[float]:
-    """实测拟合：1% 额度 ≈ 多少 token。
-
-    用 token_count 里的“本次用量”（input 已含缓存，output 含 reasoning），
-    按 resets_at 归入额度周期（容差 15 分钟），按时间累积成
-    (累计 token, used_percent) 轨迹，再做带截距的最小二乘：
-    pct = a + b × token，1% ≈ 1 / b。
-    只取最近一个有足够跨度的周期，避免跨周和并发会话污染。
-    """
-    samples = []
+def _samples_by_window(sessions: list[SessionTokens]) -> dict:
+    """按 resets_at（15 分钟容差）分组 → [(ts, pct, input+output)]。"""
+    groups: dict[int, list] = {}
     for s in sessions:
         for ts, pct, resets, inp, cached, out in s.count_samples:
-            samples.append((resets, ts, pct, inp + out))
-    if not samples:
+            groups.setdefault(round(resets / 900), []).append(
+                (ts, float(pct), inp + out))
+    return groups
+
+
+def _trajectory(rows: list) -> list:
+    """(累计 token, 运行最大 used%) 轨迹；同窗口内的回落视为抖动。"""
+    pts: list = []
+    cum = 0.0
+    run_pct: Optional[float] = None
+    for _, pct, total in sorted(rows, key=lambda x: x[0]):
+        cum += total
+        run_pct = pct if run_pct is None else max(run_pct, pct)
+        pts.append((cum, run_pct))
+    return pts
+
+
+def _cum_at(pts: list, target: float) -> float:
+    """首次到达目标 used% 时的累计 token；不足/超出时取端点。"""
+    if not pts:
+        return 0.0
+    if target <= pts[0][1]:
+        return pts[0][0]
+    if target > pts[-1][1]:
+        return pts[-1][0]
+    lo, hi = 0, len(pts) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if pts[mid][1] < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    p1, c1 = pts[lo][1], pts[lo][0]
+    if lo == 0 or p1 == target:
+        return c1
+    p0, c0 = pts[lo - 1][1], pts[lo - 1][0]
+    if p1 == p0:
+        return c1
+    return c0 + (target - p0) / (p1 - p0) * (c1 - c0)
+
+
+def _window_bucket(pts: list, k: int) -> float:
+    """第 k 个 1% 区间 [k%, k+1%] 消耗的 token。"""
+    return _cum_at(pts, k + 1) - _cum_at(pts, k)
+
+
+def marginal_token_stats(sessions: list[SessionTokens],
+                         buckets: int = 8) -> Optional[dict]:
+    """最近 1% 额度实际换到了多少 token，以及近 N 个 1% 的中位数。
+
+    用 token_count 的“本次用量”（input 已含缓存，output 含 reasoning），
+    只取最近一个额度窗口；同一窗口内百分比回落取运行最大值。
+    """
+    groups = _samples_by_window(sessions)
+    if not groups:
+        return None
+    key = max(groups, key=lambda k: max(x[0] for x in groups[k]))
+    pts = _trajectory(groups[key])
+    if len(pts) < 2:
         return None
 
-    # 同一次重置的 resets_at 可能抖动几秒，按 15 分钟合并成同一周期
-    groups: dict[int, list] = {}
-    for resets, ts, pct, total in samples:
-        groups.setdefault(round(resets / 900), []).append((ts, pct, total))
+    top = pts[-1][1]
+    bottom = pts[0][1]
+    if top - bottom < 1.0:
+        return None
 
-    def fit(rows: list) -> Optional[float]:
-        rows = sorted(rows, key=lambda x: x[0])
-        # 百分比的小幅抖动（≤2%）视为服务端抖动；真正的周期重置才会跌很多
-        segments: list = []
-        cur: list = []
-        cum = 0.0
-        prev_pct = None
-        for _, pct, total in rows:
-            if prev_pct is not None and pct < prev_pct - 2.0:
-                if cur:
-                    segments.append(cur)
-                cur = []
-                cum = 0.0
-            cum += total
-            cur.append((cum, pct))
-            prev_pct = pct
-        if cur:
-            segments.append(cur)
+    last = _window_bucket(pts, int(math.floor(top)) - 1) if top == int(top) else \
+        _cum_at(pts, top) - _cum_at(pts, top - 1.0)
+    vals = []
+    k = 1
+    while k <= buckets and top - k >= bottom:
+        vals.append(_cum_at(pts, top - k + 1) - _cum_at(pts, top - k))
+        k += 1
+    med = statistics.median(vals) if vals else None
+    return {"last": last, "median": med, "buckets": len(vals), "pct": top}
 
-        best = None  # (跨度, R²) -> token/1%
-        for pts in segments:
-            if len(pts) < 3:
-                continue
-            p_lo = min(p for _, p in pts)
-            p_hi = max(p for _, p in pts)
-            if p_hi - p_lo < 2.0:
-                continue
-            n = len(pts)
-            mean_c = sum(c for c, _ in pts) / n
-            mean_p = sum(p for _, p in pts) / n
-            var_c = sum((c - mean_c) ** 2 for c, _ in pts)
-            cov = sum((c - mean_c) * (p - mean_p) for c, p in pts)
-            if var_c <= 0 or cov <= 0:
-                continue
-            b = cov / var_c  # pct / token
-            ss = sum((p - (mean_p + b * (c - mean_c))) ** 2 for c, p in pts)
-            ss0 = sum((p - mean_p) ** 2 for _, p in pts)
-            r2 = 1 - ss / ss0 if ss0 else 0
-            if r2 < 0.8:
-                continue
-            score = (p_hi - p_lo, r2)
-            if best is None or score > best[0]:
-                best = (score, 1.0 / b)
-        return best[1] if best else None
 
-    for key in sorted(groups, key=lambda k: -max(x[0] for x in groups[k])):
-        rate = fit(groups[key])
-        if rate:
-            return rate
-    return None
+def marginal_series(sessions: list[SessionTokens], limit: int = 100) -> list:
+    """跨额度周，按时间顺序返回每个完整 1% 区间消耗的 token。
+
+    结果：[{"v": token, "w": 周标识}]，最多 limit 个；跨周点用 w 区分。
+    """
+    groups = _samples_by_window(sessions)
+    out: list = []
+    for key in sorted(groups):
+        pts = _trajectory(groups[key])
+        if len(pts) < 2:
+            continue
+        bottom = pts[0][1]
+        top = pts[-1][1]
+        k0 = int(math.ceil(bottom))
+        k1 = int(math.floor(top)) - 1
+        for k in range(k0, k1 + 1):
+            v = _window_bucket(pts, k)
+            if v > 0:
+                out.append({"v": v, "w": key})
+    return out[-limit:]
 
 
 def fmt_tok(n: float) -> str:
