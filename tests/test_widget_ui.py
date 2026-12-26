@@ -1,0 +1,139 @@
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication
+
+import history
+from pools import PoolSnapshot
+from usage import RateWindow, UsageSnapshot
+from viewmodel import PoolTelemetry
+from widget import QuotaWidget
+
+_APP = QApplication.instance() or QApplication([])
+
+
+class TestWidgetUI(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old = (history.DATA_DIR, history.HISTORY_FILE, history.SETTINGS_FILE)
+        history.DATA_DIR = Path(self.tmp.name)
+        history.HISTORY_FILE = history.DATA_DIR / "history.jsonl"
+        history.SETTINGS_FILE = history.DATA_DIR / "settings.json"
+        self.w = QuotaWidget(enable_tray=False)
+
+    def tearDown(self):
+        self.w.close()
+        self.w.deleteLater()
+        _APP.processEvents()
+        history.DATA_DIR, history.HISTORY_FILE, history.SETTINGS_FILE = self._old
+        self.tmp.cleanup()
+
+    def _populate_burst(self):
+        now = datetime.now().timestamp()
+        self.w.submit_codex(UsageSnapshot(
+            fetched_at=now,
+            weekly=RateWindow(38.0, 10080, int(now + 3.5 * 86400)),
+            five_hour=RateWindow(12.0, 300, int(now + 2 * 3600)),
+        ))
+        self.w.submit_agy({
+            "gemini": PoolSnapshot(
+                pool_id="gemini", label="Gemini", fetched_at=now,
+                weekly=RateWindow(20.0, 10080, int(now + 4.6 * 86400)),
+                five_hour=RateWindow(6.0, 300, int(now + 3 * 3600)),
+            ),
+            "claude": PoolSnapshot(
+                pool_id="claude", label="Claude Opus", fetched_at=now,
+                weekly=RateWindow(54.0, 10080, int(now + 3.3 * 86400)),
+                five_hour=RateWindow(92.0, 300, int(now + 38 * 60)),
+            ),
+        })
+        self.w.submit_telemetry("codex", PoolTelemetry(
+            in_t=2_000_000, cached_t=40_000_000, out_t=1_800_000, hit_rate=0.81,
+            per_pct_last=330_000, per_pct_med=310_000,
+            eq_series=[{"v": 280_000, "w": 1}, {"v": 310_000, "w": 1}, {"v": 330_000, "w": 2}],
+            speed=102.0, speed_convs=1, model_name="GPT-5.4",
+        ))
+        self.w.submit_telemetry("gemini", PoolTelemetry(
+            in_t=3_000_000, cached_t=58_000_000, out_t=2_600_000, hit_rate=0.88,
+            per_pct_last=460_000, per_pct_med=480_000,
+            eq_series=[{"v": 440_000, "w": 1}, {"v": 490_000, "w": 1}],
+            speed=270.0, speed_convs=1, model_name="Helium",
+        ))
+        self.w.submit_telemetry("claude", PoolTelemetry(
+            in_t=1_000_000, cached_t=14_000_000, out_t=620_000, hit_rate=0.76,
+            per_pct_last=150_000, per_pct_med=140_000,
+            eq_series=[{"v": 130_000, "w": 1}, {"v": 150_000, "w": 1}],
+            speed=64.0, speed_convs=1, model_name="Opus 5.5",
+        ))
+        _APP.processEvents()
+
+    def test_default_theme_and_switching_persists(self):
+        self.assertEqual(self.w.theme_id, "dark_glass")
+        self._populate_burst()
+        for tid in ("clear_glass", "instrument", "dark_glass"):
+            self.w.set_theme(tid)
+            self.assertEqual(self.w.theme_id, tid)
+            self.assertEqual(history.load_settings().get("theme"), tid)
+            pill_pm = self.w.grab()
+            self.assertFalse(pill_pm.isNull())
+            self.w._expand()
+            _APP.processEvents()
+            pop_pm = self.w.popup.grab()
+            self.assertFalse(pop_pm.isNull())
+
+    def test_hover_pin_hidden_by_default_and_toggles_setting(self):
+        self.assertTrue(self.w.pin.isHidden())
+        self.w.enterEvent(QEvent(QEvent.Enter))
+        _APP.processEvents()
+        self.assertFalse(self.w.pin.isHidden())
+        self.w._set_pinned(False)
+        self.assertFalse(history.load_settings().get("pinned"))
+        self.w.leaveEvent(QEvent(QEvent.Leave))
+        _APP.processEvents()
+        self.assertTrue(self.w.pin.isHidden())
+
+    def test_row_expand_grows_popup_and_shows_claude_shared_note(self):
+        self._populate_burst()
+        self.w._expand()
+        _APP.processEvents()
+        collapsed_h = self.w.popup.height()
+        self.w.toggle_row("claude")
+        _APP.processEvents()
+        self.assertEqual(self.w.open_pool_id, "claude")
+        self.assertGreater(self.w.popup.height(), collapsed_h)
+        row = self.w._row_widgets["claude"]
+        self.assertIn("与同组其他模型共用额度", row.detail_text_for_test())
+        self.w.toggle_row("claude")
+        _APP.processEvents()
+        self.assertIsNone(self.w.open_pool_id)
+
+    def test_stale_and_agy_uninstalled_states_render(self):
+        now = datetime.now().timestamp()
+        self.w.submit_codex(UsageSnapshot(
+            fetched_at=now,
+            weekly=RateWindow(30.0, 10080, int(now + 4 * 86400)),
+        ))
+        for dt in (0, 60, 180):
+            self.w.submit_agy_error("未安装 agy（Antigravity CLI）", now + dt)
+        _APP.processEvents()
+        self.assertFalse(self.w.view_model.is_stale)
+        self.assertEqual(self.w.view_model.pools[1].error, "未安装 agy")
+
+        # Now push codex into stale state (3 consecutive errors after success)
+        for dt in (60, 120, 180):
+            self.w.submit_codex(UsageSnapshot(fetched_at=now + dt, error="timeout"))
+        _APP.processEvents()
+        self.assertTrue(self.w.view_model.is_stale)
+        for tid in ("dark_glass", "clear_glass", "instrument"):
+            self.w.set_theme(tid)
+            self.assertFalse(self.w.grab().isNull())
+            self.w._expand()
+            _APP.processEvents()
+            self.assertFalse(self.w.popup.grab().isNull())
+
+
+if __name__ == "__main__":
+    unittest.main()

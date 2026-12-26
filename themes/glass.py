@@ -42,6 +42,14 @@ QMenu::indicator {{
 """
 
 
+def _paint_soft_shadow(painter: QPainter, rect: QRectF, radius: float, max_alpha: int = 26) -> None:
+    for spread, frac in ((12.0, 0.22), (9.0, 0.34), (6.5, 0.48), (4.5, 0.64), (2.5, 0.80), (1.0, 1.0)):
+        srect = rect.adjusted(-spread * 0.45, spread * 0.20, spread * 0.45, spread * 0.62)
+        sp = QPainterPath()
+        sp.addRoundedRect(srect, radius + spread * 0.28, radius + spread * 0.28)
+        painter.fillPath(sp, QColor(0, 0, 0, max(1, int(round(max_alpha * frac)))))
+
+
 class DarkGlassTheme(Theme):
     id = "dark_glass"
     label = "深色玻璃"
@@ -54,12 +62,7 @@ class DarkGlassTheme(Theme):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        # 柔和外投影
-        for spread, alpha in ((10.0, 24), (5.0, 38), (2.0, 52)):
-            srect = rect.adjusted(-spread * 0.5, spread * 0.25, spread * 0.5, spread * 0.75)
-            sp = QPainterPath()
-            sp.addRoundedRect(srect, radius + spread * 0.3, radius + spread * 0.3)
-            painter.fillPath(sp, QColor(0, 0, 0, alpha))
+        _paint_soft_shadow(painter, rect, radius, max_alpha=28)
 
         # 主体深色玻璃底色
         painter.fillPath(path, QColor(15, 16, 23, 232))
@@ -123,6 +126,7 @@ class ClearGlassTheme(Theme):
     label = "透明玻璃"
     is_instrument = False
     is_clear_glass = True
+    accent_red = "#FF867C"
 
     def paint_shell(self, painter: QPainter, widget: QWidget, rect: QRectF, radius: float) -> None:
         painter.save()
@@ -130,12 +134,7 @@ class ClearGlassTheme(Theme):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        # 外投影
-        for spread, alpha in ((10.0, 20), (5.0, 32), (2.0, 44)):
-            srect = rect.adjusted(-spread * 0.5, spread * 0.25, spread * 0.5, spread * 0.75)
-            sp = QPainterPath()
-            sp.addRoundedRect(srect, radius + spread * 0.3, radius + spread * 0.3)
-            painter.fillPath(sp, QColor(0, 0, 0, alpha))
+        _paint_soft_shadow(painter, rect, radius, max_alpha=24)
 
         # 裁切到圆角内绘制壁纸高斯模糊切片
         avg_lum = SHARED_WALLPAPER_CACHE.paint_blurred_backdrop(painter, widget, rect, path)
@@ -144,8 +143,8 @@ class ClearGlassTheme(Theme):
             painter.fillPath(path, QColor(20, 22, 32, 200))
         else:
             # 亮壁纸自动加深遮罩以保证白字清晰
-            scrim_alpha = int(round(68 + max(0.0, avg_lum - 90.0) * 0.45))
-            scrim_alpha = max(68, min(142, scrim_alpha))
+            scrim_alpha = int(round(88 + max(0.0, avg_lum - 85.0) * 0.45))
+            scrim_alpha = max(88, min(156, scrim_alpha))
             painter.fillPath(path, QColor(14, 14, 24, scrim_alpha))
 
         # 顶→底玻璃光泽

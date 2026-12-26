@@ -2,11 +2,27 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import re
 from typing import Optional
 
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QWidget
+
+_RGBA_RE = re.compile(r"^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$", re.I)
+
+
+def parse_color(value: str | QColor) -> QColor:
+    """解析 #hex 或 CSS rgba(r,g,b,a) 字符串为 QColor（Qt 原生不支持 rgba 字符串）。"""
+    if isinstance(value, QColor):
+        return QColor(value)
+    s = value.strip()
+    m = _RGBA_RE.match(s)
+    if m:
+        r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        a = max(0, min(255, int(round(float(m.group(4)) * 255.0))))
+        return QColor(r, g, b, a)
+    return QColor(s)
 
 POOL_COLORS = {
     "codex": "#34D961",

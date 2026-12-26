@@ -1,134 +1,106 @@
-"""PySide6 悬浮条：折叠为胶囊小条（发光点+数字+迷你进度），悬停展开玻璃面板。"""
+"""PySide6 多额度池悬浮窗：三套可切换外观（深色玻璃 / 透明玻璃 / 精密仪器）。"""
 from __future__ import annotations
 
 import ctypes
 import statistics
-from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from PySide6.QtCore import (
-    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal,
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QIcon, QLinearGradient, QPainter,
-    QPainterPath, QPen, QRadialGradient,
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
 )
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel,
-    QMenu, QProgressBar, QSizePolicy, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QApplication,
+    QGraphicsOpacityEffect,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QSizePolicy,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
 )
 
-from config import (
-    COLOR_AMBER, COLOR_GREEN, COLOR_RED, COLLAPSED_H, EXPAND_MS,
-    PANEL_W, USAGE_PAGE,
-)
-from forecast import Forecast, forecast
+from config import DEFAULT_THEME, EXPAND_MS, PANEL_W, POLL_INTERVAL_SEC, USAGE_PAGE
 from history import append_sample, load_samples, load_settings, save_settings
+from pools import PoolSnapshot
+from themes import THEME_LABELS, THEME_ORDER, Theme, get_theme, pool_color
+from themes.base import parse_color
+from themes.icons import (
+    draw_activity_rings,
+    draw_chevron,
+    draw_dot_matrix,
+    draw_instrument_scale,
+    draw_model_icon,
+    draw_warning_icon,
+)
 from tokens import fmt_tok
 from usage import UsageSnapshot
+from viewmodel import PoolTelemetry, PoolView, QuotaStore, WidgetViewModel
 
-TEXT_MAIN = "#f2f2f5"
-TEXT_MUTED = "#9a9aa2"
-TEXT_FAINT = "#70707a"
-HAIRLINE = "rgba(255,255,255,0.08)"
-CARD_BG = "rgba(255,255,255,0.055)"
 APP_ICON = Path(__file__).resolve().parent / "assets" / "icon.ico"
 
-SHELL_QSS = f"""
-#shell {{ background: rgba(16,16,22,0.90); border-radius: 16px;
-          border: 1px solid rgba(255,255,255,0.13); }}
-#bar_pct {{ color: {TEXT_MAIN}; font-size: 12px; font-weight: 600; }}
-#bar_days {{ color: {TEXT_MUTED}; font-size: 11px; }}
-#caption {{ color: {TEXT_FAINT}; font-size: 10px; }}
-#pct {{ font-size: 26px; font-weight: 700; }}
-#countdown {{ color: {TEXT_MUTED}; font-size: 11px; }}
-#muted {{ color: {TEXT_MUTED}; font-size: 11px; }}
-#card {{ background: {CARD_BG}; border-radius: 10px;
-         border: 1px solid {HAIRLINE}; }}
-#card_title {{ color: {TEXT_FAINT}; font-size: 10px; }}
-#card_main {{ color: {TEXT_MAIN}; font-size: 14px; font-weight: 650; }}
-#card_sub {{ color: {TEXT_MUTED}; font-size: 11px; }}
-#bar_progress, #mini_progress {{
-    background: rgba(255,255,255,0.10); border: none; border-radius: 2px; }}
-#bar_progress {{ max-height: 5px; min-height: 5px; }}
-#mini_progress {{ max-height: 4px; min-height: 4px; max-width: 36px; }}
-QMenu {{ background: rgba(22,22,28,0.97); color: {TEXT_MAIN};
-         border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 6px; }}
-QMenu::item {{ padding: 7px 22px; border-radius: 8px; font-size: 12px; }}
-QMenu::item:selected {{ background: rgba(255,255,255,0.09); }}
-QMenu::separator {{ height: 1px; background: {HAIRLINE}; margin: 5px 8px; }}
-"""
+
+def _fmt_days(val: Optional[float]) -> str:
+    if val is None:
+        return "--"
+    if val >= 99.0:
+        return "∞"
+    return f"{val:.1f}"
 
 
-def _status_color(remain_pct: float) -> str:
-    if remain_pct > 40:
-        return COLOR_GREEN
-    if remain_pct > 15:
-        return COLOR_AMBER
-    return COLOR_RED
+def _make_font(theme: Theme, px: int, bold: bool = False) -> QFont:
+    f = QFont()
+    f.setFamilies(list(theme.font_families))
+    f.setPixelSize(px)
+    f.setWeight(QFont.DemiBold if bold else QFont.Normal)
+    return f
 
 
-def _lighter(hex_color: str, factor: float = 1.45) -> QColor:
-    c = QColor(hex_color)
-    r = min(255, int(c.red() + (255 - c.red()) * (factor - 1)))
-    g = min(255, int(c.green() + (255 - c.green()) * (factor - 1)))
-    b = min(255, int(c.blue() + (255 - c.blue()) * (factor - 1)))
-    return QColor(r, g, b)
-
-
-def _progress_qss(color: str, obj: str) -> str:
-    hi = _lighter(color).name()
-    return (f"{obj}::chunk {{ border-radius: 2px;"
-            f" background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-            f" stop:0 {color}, stop:1 {hi}); }}")
-
-
-class StatusDot(QWidget):
-    """发光状态点：实心圆 + 柔和光晕。"""
-
-    def __init__(self, color: str = TEXT_MUTED) -> None:
-        super().__init__()
-        self.setFixedSize(18, 18)
-        self._color = QColor(color)
-
-    def set_color(self, color: str) -> None:
-        self._color = QColor(color)
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        halo = QRadialGradient(9.0, 9.0, 9.0)
-        halo.setColorAt(0.0, QColor(self._color.red(), self._color.green(),
-                                    self._color.blue(), 120))
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.setBrush(QBrush(halo))
-        p.drawEllipse(0, 0, 18, 18)
-        p.setBrush(self._color)
-        p.drawEllipse(6, 6, 6, 6)
+def _text_w(theme: Theme, text: str, px: int, bold: bool = False) -> int:
+    return QFontMetrics(_make_font(theme, px, bold)).horizontalAdvance(text)
 
 
 class PinButton(QWidget):
-    """图钉开关：置顶时点亮为强调色，未置顶为弱灰。"""
+    """小窗右侧置顶图钉：默认隐藏，鼠标移到小窗上时显示。"""
 
     toggled = Signal(bool)
 
-    def __init__(self, pinned: bool = True) -> None:
+    def __init__(self, pinned: bool, theme: Theme) -> None:
         super().__init__()
-        self.setFixedSize(18, 18)
+        self.setFixedSize(20, 20)
         self.setCursor(Qt.PointingHandCursor)
         self._pinned = pinned
+        self._theme = theme
         self._hover = False
         self._pressed = False
         self._sync_tooltip()
 
-    def is_pinned(self) -> bool:
-        return self._pinned
+    def set_theme(self, theme: Theme) -> None:
+        self._theme = theme
+        self.update()
 
     def set_pinned(self, pinned: bool) -> None:
-        """外部同步状态（不发 toggled，避免回环）。"""
         self._pinned = pinned
         self._sync_tooltip()
         self.update()
@@ -148,7 +120,7 @@ class PinButton(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             self._pressed = True
-            event.accept()  # 阻止冒泡到悬浮条（否则会打开用量页）
+            event.accept()
             return
         super().mousePressEvent(event)
 
@@ -166,42 +138,46 @@ class PinButton(QWidget):
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        color = QColor(COLOR_GREEN if self._pinned else TEXT_FAINT)
-        if self._hover:
-            color = _lighter(color.name())
+        p.setRenderHint(QPainter.Antialiasing, True)
+        active = parse_color(self._theme.pin_active)
+        inactive = parse_color(self._theme.pin_inactive)
+        color = active if self._pinned else inactive
         if self._hover or self._pinned:
-            bg = QColor(COLOR_GREEN if self._pinned else "#ffffff")
-            bg.setAlpha(28 if self._pinned else 18)
+            bg = parse_color(active if self._pinned else self._theme.text_main)
+            bg.setAlpha(36 if self._pinned else 24)
             p.setPen(Qt.NoPen)
             p.setBrush(bg)
-            p.drawRoundedRect(QRectF(0.5, 0.5, 17.0, 17.0), 6.0, 6.0)
-        # 钉帽 + 钉颈 + 钉针
+            p.drawRoundedRect(QRectF(1.0, 1.0, 18.0, 18.0), 6.0, 6.0)
         p.setPen(Qt.NoPen)
         p.setBrush(color)
-        p.drawRoundedRect(QRectF(4.5, 3.0, 9.0, 5.0), 1.6, 1.6)
-        p.drawRoundedRect(QRectF(7.5, 7.5, 3.0, 2.5), 1.0, 1.0)
+        p.drawRoundedRect(QRectF(5.5, 4.0, 9.0, 4.8), 1.6, 1.6)
+        p.drawRoundedRect(QRectF(8.5, 8.2, 3.0, 2.4), 1.0, 1.0)
         pen = QPen(color, 1.4)
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
-        p.drawLine(QPointF(9.0, 9.5), QPointF(9.0, 14.0))
+        p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 15.0))
 
 
 class Sparkline(QWidget):
-    """最近若干 1% 的 token 曲线：细线 + 渐变面积 + 中位虚线 + 周分界。"""
+    """1% 等价 token 趋势折线：细线 + 渐变面积 + 中位虚线 + 周分界。"""
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(30)
+        self.setFixedHeight(28)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self._vals: list = []
+        self._vals: list[float] = []
         self._wins: list = []
-        self.hide()
+        self._line_color = QColor("#34D961")
+        self._median_color = QColor(255, 255, 255, 72)
+        self._fill_area = True
 
-    def set_series(self, series: list) -> None:
+    def configure(self, series: list, line_color: str, median_color: str, fill_area: bool) -> None:
         self._vals = [float(x.get("v", 0)) for x in series]
         self._wins = [x.get("w") for x in series]
+        self._line_color = parse_color(line_color)
+        self._median_color = parse_color(median_color)
+        self._fill_area = fill_area
         self.setVisible(len(self._vals) >= 2)
         self.update()
 
@@ -209,8 +185,8 @@ class Sparkline(QWidget):
         if len(self._vals) < 2:
             return
         p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(1.0, 2.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 4.0))
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(2.0, 3.0, max(1.0, self.width() - 4.0), max(1.0, self.height() - 6.0))
         vals = self._vals
         vmin, vmax = min(vals), max(vals)
         if vmax <= vmin:
@@ -219,13 +195,13 @@ class Sparkline(QWidget):
         def y_of(v: float) -> float:
             return r.bottom() - (v - vmin) / (vmax - vmin) * r.height()
 
-        # 中位数虚线
         med = statistics.median(vals)
-        p.setPen(QPen(QColor(255, 255, 255, 34), 1.0, Qt.DashLine))
+        p.setPen(QPen(self._median_color, 1.0, Qt.DashLine))
         p.drawLine(QPointF(r.left(), y_of(med)), QPointF(r.right(), y_of(med)))
 
-        # 周分界
-        p.setPen(QPen(QColor(255, 255, 255, 26), 1.0, Qt.DotLine))
+        div_col = QColor(self._median_color)
+        div_col.setAlpha(max(24, div_col.alpha() // 2))
+        p.setPen(QPen(div_col, 1.0, Qt.DotLine))
         n = len(vals)
         for i in range(1, n):
             if self._wins[i] != self._wins[i - 1]:
@@ -241,32 +217,619 @@ class Sparkline(QWidget):
             else:
                 path.lineTo(pt)
 
-        area = QPainterPath(path)
-        area.lineTo(r.right(), r.bottom())
-        area.lineTo(r.left(), r.bottom())
-        area.closeSubpath()
-        grad = QLinearGradient(0.0, r.top(), 0.0, r.bottom())
-        grad.setColorAt(0.0, QColor(52, 211, 153, 62))
-        grad.setColorAt(1.0, QColor(52, 211, 153, 0))
-        p.fillPath(area, grad)
+        if self._fill_area:
+            area = QPainterPath(path)
+            area.lineTo(r.right(), r.bottom())
+            area.lineTo(r.left(), r.bottom())
+            area.closeSubpath()
+            grad = QLinearGradient(0.0, r.top(), 0.0, r.bottom())
+            top = QColor(self._line_color)
+            top.setAlpha(56)
+            bot = QColor(self._line_color)
+            bot.setAlpha(0)
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
+            p.fillPath(area, grad)
 
-        pen = QPen(QColor(COLOR_GREEN), 1.4)
+        pen = QPen(self._line_color, 1.6)
         pen.setCapStyle(Qt.RoundCap)
         pen.setJoinStyle(Qt.RoundJoin)
         p.setPen(pen)
         p.drawPath(path)
 
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(COLOR_GREEN))
-        p.drawEllipse(QPointF(r.right(), y_of(vals[-1])), 2.2, 2.2)
+        p.setBrush(self._line_color)
+        p.drawEllipse(QPointF(r.right(), y_of(vals[-1])), 2.3, 2.3)
 
 
-class PanelPopup(QFrame):
-    """独立展开面板：悬浮条不动，面板在屏幕可用空间内展开。"""
+class ScaleCanvas(QWidget):
+    """精密仪器主题内的单行水平刻度尺组件。"""
 
-    def __init__(self, owner, flags) -> None:
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedHeight(22)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._pool: Optional[PoolView] = None
+        self._dim = False
+
+    def set_pool(self, pool: PoolView, dim: bool) -> None:
+        self._pool = pool
+        self._dim = dim
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if self._pool is None:
+            return
+        p = QPainter(self)
+        draw_instrument_scale(p, QRectF(0.0, 0.0, float(self.width()), float(self.height())),
+                              self._pool, dim_all=self._dim)
+
+
+class PoolSummaryCanvas(QWidget):
+    """池子行的上半部分（图标、名称、周%、续航、剩余等价 token、5h%、tok/s、展开箭头）。"""
+
+    def __init__(self, owner: "PoolRowWidget") -> None:
+        super().__init__()
+        self._owner = owner
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event) -> None:
+        pv = self._owner.pool
+        th = self._owner.theme
+        if pv is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w = float(self.width())
+        global_stale = self._owner.global_stale
+        alert = (not global_stale) and pv.status in ("burst", "fast")
+
+        main_c = parse_color(th.text_main)
+        sub_c = parse_color(th.text_sub)
+        faint_c = parse_color(th.text_faint)
+        red_c = parse_color(th.accent_red)
+
+        if pv.status == "unavail":
+            mono = th.icon_mono_color(False)
+            draw_model_icon(p, QRectF(0.0, 3.0, 15.0, 15.0), pv.pool_id, mono_color=mono)
+            p.setFont(_make_font(th, 12 if th.is_instrument else 13, bold=True))
+            p.setPen(main_c)
+            name = pv.label.upper() if th.is_instrument else pv.label
+            p.drawText(QRectF(22.0, 0.0, 120.0, 21.0), Qt.AlignVCenter | Qt.AlignLeft, name)
+            p.setFont(_make_font(th, 11))
+            p.setPen(sub_c)
+            p.drawText(QRectF(120.0, 0.0, max(10.0, w - 120.0), 21.0),
+                       Qt.AlignVCenter | Qt.AlignRight, pv.error or "暂不可用")
+            return
+
+        if th.is_instrument:
+            mono = th.icon_mono_color(alert)
+            draw_model_icon(p, QRectF(0.0, 5.0, 14.0, 14.0), pv.pool_id, mono_color=mono)
+            p.setFont(_make_font(th, 12))
+            p.setPen(main_c)
+            p.drawText(QRectF(21.0, 2.0, w - 90.0, 20.0),
+                       Qt.AlignVCenter | Qt.AlignLeft, pv.label.upper())
+            pct_str = f"{round(pv.weekly_remain_pct):02d}"
+            pct_c = red_c if (not global_stale and pv.status == "fast") else main_c
+            p.setFont(_make_font(th, 12))
+            p.setPen(sub_c)
+            p.drawText(QRectF(w - 14.0, 5.0, 14.0, 17.0), Qt.AlignBottom | Qt.AlignRight, "%")
+            p.setFont(_make_font(th, 22, bold=True))
+            p.setPen(pct_c)
+            p.drawText(QRectF(w - 90.0, 0.0, 74.0, 24.0), Qt.AlignBottom | Qt.AlignRight, pct_str)
+            return
+
+        # 玻璃主题三行紧凑排版
+        draw_model_icon(p, QRectF(0.0, 3.0, 15.0, 15.0), pv.pool_id)
+        p.setFont(_make_font(th, 13, bold=True))
+        p.setPen(main_c)
+        p.drawText(QRectF(22.0, 0.0, w - 82.0, 21.0), Qt.AlignVCenter | Qt.AlignLeft, pv.label)
+
+        pct_txt = f"{round(pv.weekly_remain_pct)}%"
+        p.setFont(_make_font(th, 16, bold=True))
+        p.setPen(red_c if (not global_stale and pv.status == "fast") else main_c)
+        p.drawText(QRectF(w - 72.0, -1.0, 72.0, 22.0), Qt.AlignVCenter | Qt.AlignRight, pct_txt)
+
+        # 第 2 行：可撑 / 重置 + 剩 ≈ 万
+        short_runway = (
+            pv.runway_days is not None
+            and pv.reset_weekly_days is not None
+            and pv.runway_days < pv.reset_weekly_days
+        )
+        runway_txt = f"可撑 {_fmt_days(pv.runway_days)} 天 · 重置 {_fmt_days(pv.reset_weekly_days)} 天"
+        p.setFont(_make_font(th, 11))
+        p.setPen(red_c if (not global_stale and short_runway) else sub_c)
+        p.drawText(QRectF(0.0, 25.0, w - 88.0, 17.0), Qt.AlignVCenter | Qt.AlignLeft, runway_txt)
+
+        rem_txt = f"剩 ≈ {fmt_tok(pv.remain_equiv_tokens)}" if pv.remain_equiv_tokens else "校准中"
+        p.setFont(_make_font(th, 11, bold=bool(pv.remain_equiv_tokens)))
+        p.setPen(main_c if pv.remain_equiv_tokens else faint_c)
+        p.drawText(QRectF(w - 92.0, 25.0, 92.0, 17.0), Qt.AlignVCenter | Qt.AlignRight, rem_txt)
+
+        # 第 3 行：5h + 模型名 tok/s + 展开箭头
+        tel = pv.telemetry
+        if pv.status == "burst" and pv.five_hour_remain_pct is not None:
+            l3 = f"5h {round(pv.five_hour_remain_pct)}%"
+            if pv.reset_5h_text:
+                l3 += f" · {pv.reset_5h_text}后恢复"
+            p.setPen(sub_c if global_stale else red_c)
+        else:
+            parts = []
+            if pv.five_hour_remain_pct is not None:
+                parts.append(f"5h {round(pv.five_hour_remain_pct)}%")
+            if tel.speed:
+                m_prefix = f"{tel.model_name} " if tel.model_name else ""
+                parts.append(f"{m_prefix}{tel.speed:.0f} tok/s")
+            l3 = " · ".join(parts) if parts else "等待更多数据"
+            p.setPen(sub_c)
+        p.setFont(_make_font(th, 11))
+        p.drawText(QRectF(0.0, 44.0, w - 18.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, l3)
+        draw_chevron(p, QRectF(w - 13.0, 46.0, 12.0, 12.0), self._owner.expanded, sub_c)
+
+
+class InstrumentSubCanvas(QWidget):
+    """精密仪器主题刻度尺下方的两行数值（撑/重置 + 剩≈万；5H + MODEL TOK/S + 箭头）。"""
+
+    def __init__(self, owner: "PoolRowWidget") -> None:
+        super().__init__()
+        self._owner = owner
+        self.setFixedHeight(34)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event) -> None:
+        pv = self._owner.pool
+        th = self._owner.theme
+        if pv is None or pv.status == "unavail":
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w = float(self.width())
+        global_stale = self._owner.global_stale
+        main_c = QColor(th.text_main)
+        sub_c = QColor(th.text_sub)
+        red_c = QColor(th.accent_red)
+
+        short_runway = (
+            pv.runway_days is not None
+            and pv.reset_weekly_days is not None
+            and pv.runway_days < pv.reset_weekly_days
+        )
+        p.setFont(_make_font(th, 11))
+        p.setPen(red_c if (not global_stale and short_runway) else sub_c)
+        p.drawText(
+            QRectF(0.0, 0.0, w - 82.0, 16.0),
+            Qt.AlignVCenter | Qt.AlignLeft,
+            f"撑 {_fmt_days(pv.runway_days)}D · 重置 {_fmt_days(pv.reset_weekly_days)}D",
+        )
+        rem_txt = f"≈{fmt_tok(pv.remain_equiv_tokens)}" if pv.remain_equiv_tokens else "校准中"
+        p.setPen(main_c if pv.remain_equiv_tokens else sub_c)
+        p.drawText(QRectF(w - 84.0, 0.0, 84.0, 16.0), Qt.AlignVCenter | Qt.AlignRight, rem_txt)
+
+        tel = pv.telemetry
+        h_alert = (not global_stale) and (pv.five_hour_remain_pct is not None and pv.five_hour_remain_pct < 20.0)
+        if pv.status == "burst" and pv.five_hour_remain_pct is not None:
+            l3 = f"5H {round(pv.five_hour_remain_pct):02d}"
+            if pv.reset_5h_text:
+                l3 += f" · {pv.reset_5h_text.replace(' 分钟', 'M').replace(' 小时', 'H')} 后恢复"
+        else:
+            parts = []
+            if pv.five_hour_remain_pct is not None:
+                parts.append(f"5H {round(pv.five_hour_remain_pct):02d}")
+            if tel.speed:
+                m_prefix = f"{tel.model_name.upper()} " if tel.model_name else ""
+                parts.append(f"{m_prefix}{tel.speed:.0f} TOK/S")
+            l3 = " · ".join(parts) if parts else "--"
+        p.setPen(red_c if h_alert else sub_c)
+        p.drawText(QRectF(0.0, 17.0, w - 18.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, l3)
+        draw_chevron(p, QRectF(w - 13.0, 19.0, 12.0, 12.0), self._owner.expanded, sub_c)
+
+
+class PoolRowWidget(QWidget):
+    """单个额度池行：默认紧凑汇总，左键点击展开/收起详情。"""
+
+    clicked = Signal(str)
+
+    def __init__(self, pool_id: str, theme: Theme) -> None:
+        super().__init__()
+        self.pool_id = pool_id
+        self.pool: Optional[PoolView] = None
+        self.theme: Theme = theme
+        self.expanded: bool = False
+        self.global_stale: bool = False
+        self._hovered: bool = False
+        self.setCursor(Qt.PointingHandCursor)
+
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(11, 9, 11, 9)
+        self._lay.setSpacing(4)
+
+        self._summary = PoolSummaryCanvas(self)
+        self._summary.setFixedHeight(61)
+        self._lay.addWidget(self._summary)
+
+        self._scale = ScaleCanvas()
+        self._inst_sub = InstrumentSubCanvas(self)
+        self._lay.addWidget(self._scale)
+        self._lay.addWidget(self._inst_sub)
+
+        # 展开详情抽屉
+        self._detail = QWidget()
+        self._detail.setAttribute(Qt.WA_TransparentForMouseEvents)
+        dl = QVBoxLayout(self._detail)
+        dl.setContentsMargins(0, 8, 0, 2)
+        dl.setSpacing(6)
+
+        self._eq_hdr = QHBoxLayout()
+        self._eq_hdr.setSpacing(6)
+        self._eq_k = QLabel("1% ≈ token（含缓存）")
+        self._eq_v = QLabel("")
+        self._eq_v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._eq_hdr.addWidget(self._eq_k)
+        self._eq_hdr.addStretch(1)
+        self._eq_hdr.addWidget(self._eq_v)
+        dl.addLayout(self._eq_hdr)
+
+        self._spark = Sparkline()
+        dl.addWidget(self._spark)
+
+        self._kv_labels: list[tuple[QLabel, QLabel]] = []
+        for title in ("只在工作日用", "每天都用", "缓存命中", "本周输入 / 输出"):
+            r = QHBoxLayout()
+            r.setSpacing(6)
+            k = QLabel(title)
+            v = QLabel("--")
+            v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            r.addWidget(k)
+            r.addStretch(1)
+            r.addWidget(v)
+            dl.addLayout(r)
+            self._kv_labels.append((k, v))
+
+        self._note_lbl = QLabel("")
+        self._note_lbl.setWordWrap(True)
+        dl.addWidget(self._note_lbl)
+
+        self._lay.addWidget(self._detail)
+        self._detail.hide()
+
+    def update_state(self, pv: PoolView, theme: Theme, expanded: bool, global_stale: bool) -> None:
+        self.pool = pv
+        self.theme = theme
+        self.global_stale = global_stale
+        self.expanded = expanded and pv.status != "unavail"
+
+        if pv.status == "unavail":
+            self.setCursor(Qt.ArrowCursor)
+            self._lay.setContentsMargins(11, 7, 11, 7)
+            self._summary.setFixedHeight(22)
+            self._scale.hide()
+            self._inst_sub.hide()
+            self._detail.hide()
+            self._summary.update()
+            return
+
+        self.setCursor(Qt.PointingHandCursor)
+        if theme.is_instrument:
+            self._lay.setContentsMargins(8, 7, 8, 7)
+            self._summary.setFixedHeight(24)
+            self._scale.show()
+            self._scale.set_pool(pv, dim=global_stale)
+            self._inst_sub.show()
+            self._inst_sub.update()
+        else:
+            self._lay.setContentsMargins(12, 9, 12, 9)
+            self._summary.setFixedHeight(61)
+            self._scale.hide()
+            self._inst_sub.hide()
+
+        self._summary.update()
+
+        if not self.expanded:
+            self._detail.hide()
+            return
+
+        tel = pv.telemetry
+        f_txt = _make_font(theme, 11)
+        f_val = _make_font(theme, 11, bold=False)
+        for lbl in (self._eq_k, self._eq_v, self._note_lbl):
+            lbl.setFont(f_txt)
+        self._eq_k.setStyleSheet(f"color: {theme.text_sub};")
+        self._eq_v.setStyleSheet(f"color: {theme.text_main};")
+        self._eq_k.setText("1% ≈ TOKEN" if theme.is_instrument else "1% ≈ token（含缓存）")
+
+        if tel.per_pct_med or tel.per_pct_last:
+            parts = []
+            if tel.per_pct_med:
+                parts.append(f"中位 {fmt_tok(tel.per_pct_med)}")
+            if tel.per_pct_last:
+                parts.append(f"最近 {fmt_tok(tel.per_pct_last)}")
+            self._eq_v.setText(" · ".join(parts))
+        elif tel.calibrating_tokens > 0:
+            self._eq_v.setText(f"校准中 · 已记 {fmt_tok(tel.calibrating_tokens)}")
+        else:
+            self._eq_v.setText("校准中")
+
+        line_col = theme.text_main if theme.is_instrument else pool_color(pv.pool_id)
+        self._spark.configure(
+            tel.eq_series,
+            line_color=line_col,
+            median_color=theme.spark_median_color,
+            fill_area=not theme.is_instrument,
+        )
+
+        wd_txt = (
+            f"可撑 {_fmt_days(pv.wd_runway_days)} / 剩 {_fmt_days(pv.wd_remaining_days)} 个工作日"
+            if pv.wd_runway_days is not None
+            else "--"
+        )
+        ed_txt = (
+            f"可撑 {_fmt_days(pv.runway_days)} / 剩 {_fmt_days(pv.reset_weekly_days)} 天"
+            if pv.runway_days is not None
+            else "--"
+        )
+        hit_txt = f"{tel.hit_rate * 100:.0f}%" if tel.hit_rate is not None else "--"
+        total_in = tel.in_t + tel.cached_t
+        io_txt = f"{fmt_tok(total_in)}（含缓存） / {fmt_tok(tel.out_t)}" if (total_in or tel.out_t) else "--"
+        for (k_lbl, v_lbl), val in zip(self._kv_labels, (wd_txt, ed_txt, hit_txt, io_txt)):
+            k_lbl.setFont(f_txt)
+            v_lbl.setFont(f_val)
+            k_lbl.setStyleSheet(f"color: {theme.text_sub};")
+            v_lbl.setStyleSheet(f"color: {theme.text_main};")
+            v_lbl.setText(val)
+
+        if pv.shared_note:
+            self._note_lbl.setText(f"注：{pv.shared_note}")
+            self._note_lbl.setStyleSheet(f"color: {theme.text_faint};")
+            self._note_lbl.show()
+        else:
+            self._note_lbl.hide()
+
+        self._detail.show()
+
+    def detail_text_for_test(self) -> str:
+        texts = [self._eq_k.text(), self._eq_v.text(), self._note_lbl.text()]
+        for k, v in self._kv_labels:
+            texts.extend((k.text(), v.text()))
+        return " | ".join(texts)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.pool and self.pool.status != "unavail":
+            if self.rect().contains(event.position().toPoint()):
+                self.clicked.emit(self.pool_id)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if self.pool is None:
+            return
+        p = QPainter(self)
+        alert = (not self.global_stale) and self.pool.status in ("burst", "fast")
+        self.theme.paint_row_bg(p, QRectF(0.0, 0.0, float(self.width()), float(self.height())),
+                                alert=alert, hovered=self._hovered, expanded=self.expanded)
+        if self.expanded and self._detail.isVisible():
+            dy = float(self._detail.y()) + 2.0
+            p.setPen(QPen(parse_color(self.theme.divider_color), 1.0))
+            inset = 12.0 if not self.theme.is_instrument else 8.0
+            p.drawLine(QPointF(inset, dy), QPointF(self.width() - inset, dy))
+
+
+class PanelHeaderCanvas(QWidget):
+    """展开面板顶部摘要（玻璃：大三环 + 结论大字；精密仪器：状态行 + 一句结论）。"""
+
+    def __init__(self, owner: "PanelPopup") -> None:
+        super().__init__()
+        self._owner = owner
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event) -> None:
+        vm = self._owner._owner.view_model
+        th = self._owner._owner.theme
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w = float(self.width())
+        main_c = parse_color(th.text_main)
+        sub_c = parse_color(th.text_sub)
+        red_c = parse_color(th.accent_red)
+        warn_c = parse_color(th.accent_warn)
+
+        if th.is_instrument:
+            p.setFont(_make_font(th, 11))
+            p.setPen(sub_c)
+            p.drawText(QRectF(0.0, 0.0, 150.0, 18.0), Qt.AlignVCenter | Qt.AlignLeft, "QUOTA · 额度")
+            any_alert = vm.is_stale or any(pv.status in ("burst", "fast") for pv in vm.pools)
+            ts_txt = f"{vm.stale_minutes}M 前" if vm.is_stale and vm.stale_minutes else (vm.updated_time_text or "--")
+            tw = _text_w(th, ts_txt, 11)
+            dot_x = w - tw - 12.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FF4F00") if any_alert else QColor("#BDB8AE"))
+            p.drawEllipse(QPointF(dot_x, 9.0), 4.0, 4.0)
+            p.setPen(QColor("#FF4F00") if vm.is_stale else sub_c)
+            p.drawText(QRectF(0.0, 0.0, w, 18.0), Qt.AlignVCenter | Qt.AlignRight, ts_txt)
+
+            if vm.is_stale:
+                summary = f"{vm.stale_error or '读取失败'}，下面是上次的数据"
+            elif vm.advice and vm.focus:
+                summary = f"{vm.focus.short_label}：{vm.advice}"
+            elif vm.focus:
+                summary = "三个池子都够用"
+            else:
+                summary = "等待读取额度…"
+            p.setFont(_make_font(th, 11))
+            p.setPen(main_c if any_alert else sub_c)
+            p.drawText(QRectF(0.0, 22.0, w, 20.0), Qt.AlignVCenter | Qt.AlignLeft, summary)
+            return
+
+        # 玻璃主题：84px 活动三环 + 主结论
+        draw_activity_rings(p, QRectF(4.0, 6.0, 82.0, 82.0), vm.pools,
+                            stroke_width=8.0, gap=2.4, dim_all=vm.is_stale)
+        tx = 102.0
+        tw = max(40.0, w - tx)
+
+        if vm.is_stale:
+            draw_warning_icon(p, QRectF(tx, 10.0, 13.0, 13.0), warn_c)
+            label_txt = "额度数据未更新"
+            big_txt = f"{vm.stale_minutes} 分钟" if vm.stale_minutes else "已过期"
+            big_c = warn_c
+            line1 = vm.stale_error or "连接失败"
+            line2 = "下面显示的是上次成功读取的数据"
+        elif vm.focus is None:
+            label_txt = "等待数据"
+            big_txt = "--"
+            big_c = main_c
+            line1 = "正在获取 Codex 与 Antigravity 额度…"
+            line2 = ""
+        else:
+            f = vm.focus
+            draw_model_icon(p, QRectF(tx, 10.0, 13.0, 13.0), f.pool_id)
+            if f.status == "burst":
+                label_txt = f"{f.label} · 5 小时额度"
+                big_txt = f"{round(f.five_hour_remain_pct or 0)}%"
+                big_c = red_c
+                line1 = vm.advice or ""
+                line2 = ""
+            elif f.status == "fast":
+                label_txt = f"{f.label} · 本周剩余"
+                big_txt = f"{round(f.weekly_remain_pct or 0)}%"
+                big_c = red_c
+                line1 = f"可撑 {_fmt_days(f.runway_days)} 天 · {_fmt_days(f.reset_weekly_days)} 天后重置"
+                line2 = vm.advice or ""
+            else:
+                label_txt = f"本周最紧：{f.label}"
+                big_txt = f"{round(f.weekly_remain_pct or 0)}%"
+                big_c = main_c
+                line1 = f"可撑 {_fmt_days(f.runway_days)} 天 · {_fmt_days(f.reset_weekly_days)} 天后重置"
+                line2 = ""
+
+        label_x = tx + (18.0 if (vm.is_stale or vm.focus is not None) else 0.0)
+        p.setFont(_make_font(th, 12))
+        p.setPen(sub_c)
+        p.drawText(QRectF(label_x, 7.0, max(20.0, w - label_x), 18.0),
+                   Qt.AlignVCenter | Qt.AlignLeft, label_txt)
+
+        p.setFont(_make_font(th, 32, bold=True))
+        p.setPen(big_c)
+        p.drawText(QRectF(tx, 26.0, tw, 36.0), Qt.AlignVCenter | Qt.AlignLeft, big_txt)
+
+        p.setFont(_make_font(th, 11))
+        p.setPen(sub_c)
+        if line1:
+            p.drawText(QRectF(tx, 64.0, tw, 16.0), Qt.AlignVCenter | Qt.AlignLeft, line1)
+        if line2:
+            p.drawText(QRectF(tx, 80.0, tw, 16.0), Qt.AlignVCenter | Qt.AlignLeft, line2)
+
+
+class PanelPopup(QWidget):
+    """独立展开面板，支持右键切换主题、悬停保持展开与点击单行展开详情。"""
+
+    def __init__(self, owner: "QuotaWidget", flags) -> None:
         super().__init__(None, flags)
         self._owner = owner
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+
+        self._outer = QVBoxLayout(self)
+        pad = owner.theme.shadow_pad
+        self._outer.setContentsMargins(pad + 10, pad + 10, pad + 10, pad + 8)
+        self._outer.setSpacing(6)
+
+        self._header = PanelHeaderCanvas(self)
+        self._header.setFixedHeight(96)
+        self._outer.addWidget(self._header)
+
+        self._rows_container = QWidget()
+        self._rows_lay = QVBoxLayout(self._rows_container)
+        self._rows_lay.setContentsMargins(0, 0, 0, 0)
+        self._rows_lay.setSpacing(3)
+        self._rows_opacity = QGraphicsOpacityEffect(self._rows_container)
+        self._rows_opacity.setOpacity(1.0)
+        self._rows_container.setGraphicsEffect(self._rows_opacity)
+        self._outer.addWidget(self._rows_container)
+
+        self._footer = QWidget()
+        fl = QHBoxLayout(self._footer)
+        fl.setContentsMargins(6, 4, 6, 0)
+        fl.setSpacing(8)
+        self._foot_left = QLabel("")
+        self._foot_right = QLabel("右键换风格")
+        self._foot_right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        fl.addWidget(self._foot_left, 1)
+        fl.addWidget(self._foot_right, 0)
+        self._outer.addWidget(self._footer)
+
+        self._row_widgets: Dict[str, PoolRowWidget] = {}
+
+    def apply_theme(self, theme: Theme) -> None:
+        pad = theme.shadow_pad
+        if theme.is_instrument:
+            self._outer.setContentsMargins(pad + 14, pad + 12, pad + 14, pad + 11)
+            self._header.setFixedHeight(44)
+            self._rows_lay.setSpacing(4)
+        else:
+            self._outer.setContentsMargins(pad + 10, pad + 10, pad + 10, pad + 8)
+            self._header.setFixedHeight(98)
+            self._rows_lay.setSpacing(2)
+        self.setFixedWidth(PANEL_W + 2 * pad)
+        self.update()
+
+    def sync_view_model(self, vm: WidgetViewModel, theme: Theme, open_pool_id: Optional[str]) -> None:
+        self.apply_theme(theme)
+        self._rows_opacity.setOpacity(0.55 if vm.is_stale else 1.0)
+
+        seen_ids = set()
+        for pv in vm.pools:
+            seen_ids.add(pv.pool_id)
+            rw = self._row_widgets.get(pv.pool_id)
+            if rw is None:
+                rw = PoolRowWidget(pv.pool_id, theme)
+                rw.clicked.connect(self._owner.toggle_row)
+                self._row_widgets[pv.pool_id] = rw
+                self._rows_lay.addWidget(rw)
+            rw.update_state(pv, theme, expanded=(open_pool_id == pv.pool_id), global_stale=vm.is_stale)
+
+        for stale_id in list(self._row_widgets):
+            if stale_id not in seen_ids:
+                w = self._row_widgets.pop(stale_id)
+                self._rows_lay.removeWidget(w)
+                w.deleteLater()
+
+        f_foot = _make_font(theme, 11)
+        self._foot_left.setFont(f_foot)
+        self._foot_right.setFont(f_foot)
+        self._foot_right.setStyleSheet(f"color: {theme.text_faint};")
+        if vm.is_stale and vm.stale_minutes:
+            self._foot_left.setText(f"{vm.stale_minutes} 分钟前更新 · 每 {POLL_INTERVAL_SEC} 秒刷新")
+            self._foot_left.setStyleSheet(f"color: {theme.accent_warn};")
+        elif vm.updated_time_text:
+            self._foot_left.setText(f"{vm.updated_time_text} 更新 · 每 {POLL_INTERVAL_SEC} 秒刷新")
+            self._foot_left.setStyleSheet(f"color: {theme.text_faint};")
+        else:
+            self._foot_left.setText("正在获取额度…")
+            self._foot_left.setStyleSheet(f"color: {theme.text_faint};")
+
+        self._header.update()
+        self.update()
+        self.adjustSize()
+
+    def shell_rect(self) -> QRectF:
+        pad = float(self._owner.theme.shadow_pad)
+        return QRectF(pad, pad, max(1.0, self.width() - 2.0 * pad), max(1.0, self.height() - 2.0 * pad))
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        th = self._owner.theme
+        th.paint_shell(p, self, self.shell_rect(), th.panel_radius)
 
     def enterEvent(self, event) -> None:
         self._owner._collapse_timer.stop()
@@ -275,195 +838,277 @@ class PanelPopup(QFrame):
     def leaveEvent(self, event) -> None:
         self._owner._collapse_timer.start()
 
+    def contextMenuEvent(self, event) -> None:
+        self._owner.show_context_menu(event.globalPos())
 
-def _fmt_countdown(resets_ts) -> str:
-    if not resets_ts:
-        return "重置时间未知"
-    secs = max(0, int((datetime.fromtimestamp(resets_ts) - datetime.now()).total_seconds()))
-    d, r = divmod(secs, 86400)
-    h, r = divmod(r, 3600)
-    return f"{d}天{h}时" if d else f"{h}时{r // 60}分"
+
+class PillContent(QWidget):
+    """小窗胶囊里的图形与文字区域（不含右侧悬停图钉）。"""
+
+    def __init__(self, owner: "QuotaWidget") -> None:
+        super().__init__()
+        self._owner = owner
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def ideal_width(self) -> int:
+        vm = self._owner.view_model
+        th = self._owner.theme
+        parts = self._parts(vm, th)
+        if th.is_instrument:
+            w = 58 + 21
+            if parts["icon"]:
+                w += 18
+            w += _text_w(th, parts["main"], 12, bold=True)
+            if parts["sub"]:
+                w += 6 + _text_w(th, parts["sub"], 12, bold=False)
+            return max(136, w + 4)
+
+        w = 22 + 8
+        if parts["icon"]:
+            w += 19
+        w += _text_w(th, parts["main"], 13, bold=True)
+        if parts["sub"]:
+            w += 7 + _text_w(th, parts["sub"], 12, bold=False)
+        return max(118, w + 6)
+
+    @staticmethod
+    def _parts(vm: WidgetViewModel, th: Theme) -> dict:
+        if vm.is_stale:
+            mins = vm.stale_minutes or 0
+            return {
+                "icon": "warn",
+                "main": f"已过期 {mins}M" if th.is_instrument else f"数据 {mins} 分钟未更新",
+                "main_color": th.accent_warn,
+                "sub": "",
+            }
+        f = vm.focus
+        if f is None:
+            has_err = any(p.error and p.error != "加载中…" for p in vm.pools)
+            return {
+                "icon": "warn" if has_err else None,
+                "main": "暂不可用" if has_err else "加载中…",
+                "main_color": th.accent_warn if has_err else th.text_sub,
+                "sub": "",
+            }
+        if th.is_instrument:
+            if f.status == "burst":
+                return {
+                    "icon": f.pool_id,
+                    "main": f"5H {round(f.five_hour_remain_pct or 0):02d}",
+                    "main_color": th.accent_red,
+                    "sub": f.reset_5h_text.replace(" 分钟", "M").replace(" 小时", "H").replace(" ", ""),
+                }
+            if f.status == "fast":
+                return {
+                    "icon": f.pool_id,
+                    "main": f"{round(f.weekly_remain_pct or 0):02d}%",
+                    "main_color": th.accent_red,
+                    "sub": f"撑{_fmt_days(f.runway_days)}D",
+                }
+            return {
+                "icon": f.pool_id,
+                "main": f"{round(f.weekly_remain_pct or 0):02d}%",
+                "main_color": th.text_main,
+                "sub": f"{_fmt_days(f.reset_weekly_days)}D",
+            }
+        if f.status == "burst":
+            return {
+                "icon": f.pool_id,
+                "main": f"5h {round(f.five_hour_remain_pct or 0)}%",
+                "main_color": th.accent_red,
+                "sub": f"{f.reset_5h_text}后恢复" if f.reset_5h_text else "稍后恢复",
+            }
+        if f.status == "fast":
+            return {
+                "icon": f.pool_id,
+                "main": f"{round(f.weekly_remain_pct or 0)}%",
+                "main_color": th.accent_red,
+                "sub": "撑不到重置",
+            }
+        return {
+            "icon": f.pool_id,
+            "main": f"{round(f.weekly_remain_pct or 0)}%",
+            "main_color": th.text_main,
+            "sub": f"{_fmt_days(f.reset_weekly_days)} 天后重置",
+        }
+
+    def paintEvent(self, event) -> None:
+        vm = self._owner.view_model
+        th = self._owner.theme
+        parts = self._parts(vm, th)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        h = float(self.height())
+        cy = h / 2.0
+        x = 0.0
+
+        if th.is_instrument:
+            draw_dot_matrix(p, QRectF(x, 0.0, 58.0, h), vm.pools, dim_all=vm.is_stale)
+            x += 58.0 + 10.0
+            p.setPen(QPen(parse_color(th.divider_color), 1.0))
+            p.drawLine(QPointF(x, cy - 8.0), QPointF(x, cy + 8.0))
+            x += 11.0
+            if parts["icon"] == "warn":
+                draw_warning_icon(p, QRectF(x, cy - 6.5, 13.0, 13.0), parse_color(th.accent_warn))
+                x += 18.0
+            elif parts["icon"]:
+                alert = (not vm.is_stale) and vm.focus is not None and vm.focus.status in ("burst", "fast")
+                draw_model_icon(p, QRectF(x, cy - 6.5, 13.0, 13.0), parts["icon"],
+                                mono_color=th.icon_mono_color(alert))
+                x += 18.0
+            p.setFont(_make_font(th, 12, bold=True))
+            p.setPen(parse_color(parts["main_color"]))
+            mw = _text_w(th, parts["main"], 12, bold=True)
+            p.drawText(QRectF(x, 0.0, mw + 6.0, h), Qt.AlignVCenter | Qt.AlignLeft, parts["main"])
+            x += mw + 6.0
+            if parts["sub"]:
+                p.setFont(_make_font(th, 12))
+                p.setPen(parse_color(th.text_sub))
+                p.drawText(QRectF(x, 0.0, max(10.0, self.width() - x), h),
+                           Qt.AlignVCenter | Qt.AlignLeft, parts["sub"])
+            return
+
+        draw_activity_rings(p, QRectF(x, cy - 11.0, 22.0, 22.0), vm.pools,
+                            stroke_width=2.4, gap=1.0, dim_all=vm.is_stale)
+        x += 22.0 + 8.0
+        if parts["icon"] == "warn":
+            draw_warning_icon(p, QRectF(x, cy - 7.0, 14.0, 14.0), parse_color(th.accent_warn))
+            x += 19.0
+        elif parts["icon"]:
+            draw_model_icon(p, QRectF(x, cy - 7.0, 14.0, 14.0), parts["icon"])
+            x += 19.0
+        p.setFont(_make_font(th, 13, bold=True))
+        p.setPen(parse_color(parts["main_color"]))
+        mw = _text_w(th, parts["main"], 13, bold=True)
+        p.drawText(QRectF(x, 0.0, mw + 6.0, h), Qt.AlignVCenter | Qt.AlignLeft, parts["main"])
+        x += mw + 7.0
+        if parts["sub"]:
+            p.setFont(_make_font(th, 12))
+            p.setPen(parse_color(th.text_sub))
+            p.drawText(QRectF(x, 0.0, max(10.0, self.width() - x), h),
+                       Qt.AlignVCenter | Qt.AlignLeft, parts["sub"])
 
 
 class QuotaWidget(QWidget):
-    updated = Signal(object)        # submit → emit → 队列投递到 UI 线程
-    tokens_updated = Signal(object)  # token 统计同理
+    codex_updated = Signal(object)
+    agy_updated = Signal(object)
+    agy_failed = Signal(str, float)
+    telemetry_updated = Signal(str, object)
 
-    def __init__(self) -> None:
+    def __init__(self, enable_tray: bool = True) -> None:
         super().__init__()
-        self._pinned = bool(load_settings().get("pinned", True))
+        settings = load_settings()
+        self._pinned = bool(settings.get("pinned", True))
+        self.theme: Theme = get_theme(settings.get("theme", DEFAULT_THEME))
+        self.store = QuotaStore()
+        self.view_model: WidgetViewModel = self.store.build_view_model()
+        self.open_pool_id: Optional[str] = None
+        self._expanded = False
+        self._menu_open = False
+        self._press_pos = None
+        self._dragging = False
+        self.refresh_callback = None
+
         flags = Qt.FramelessWindowHint | Qt.Tool
         if self._pinned:
             flags |= Qt.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self._snapshot: Optional[UsageSnapshot] = None
-        self._forecast: Optional[Forecast] = None
-        self._tokens: Optional[dict] = None
-        self._expanded = False
-        self._press_pos = None
-        self._dragging = False
-        self.refresh_callback = None  # main 注入：立即刷新
+
         self._collapse_timer = QTimer(self)
         self._collapse_timer.setSingleShot(True)
-        self._collapse_timer.setInterval(250)
+        self._collapse_timer.setInterval(260)
         self._collapse_timer.timeout.connect(self._try_collapse)
+
         self._build_ui()
-        self._build_tray()
+        if enable_tray:
+            self._build_tray()
+        else:
+            self.tray = None
+
         self._popup_anim = QPropertyAnimation(self.popup, b"windowOpacity", self)
         self._popup_anim.setDuration(EXPAND_MS)
         self._popup_anim.setEasingCurve(QEasingCurve.OutCubic)
         self._popup_anim.finished.connect(self._on_popup_faded)
-        self.updated.connect(self._on_snapshot)
-        self.tokens_updated.connect(self._on_tokens)
+
+        self.codex_updated.connect(self._on_codex)
+        self.agy_updated.connect(self._on_agy)
+        self.agy_failed.connect(self._on_agy_failed)
+        self.telemetry_updated.connect(self._on_telemetry)
+
         self._restore_pos()
         self._apply_state()
 
+    @property
+    def theme_id(self) -> str:
+        return self.theme.id
+
+    @property
+    def _row_widgets(self) -> Dict[str, PoolRowWidget]:
+        return self.popup._row_widgets
+
     # ---- UI 构建 ----
     def _build_ui(self) -> None:
-        shell = QFrame(self, objectName="shell")
-        shell.setStyleSheet(SHELL_QSS)
-        shadow = QGraphicsDropShadowEffect(shell)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 7)
-        shadow.setColor(QColor(0, 0, 0, 150))
-        shell.setGraphicsEffect(shadow)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(shell)
-        lay = QVBoxLayout(shell)
-        lay.setContentsMargins(12, 3, 12, 7)
-        lay.setSpacing(8)
-
-        # —— 折叠态：发光点 + 数字 + 迷你进度 + 天数 ——
-        self.bar_row = QWidget()
-        row = QHBoxLayout(self.bar_row)
-        row.setContentsMargins(2, 0, 4, 0)
-        row.setSpacing(7)
-        self.dot = StatusDot()
-        self.bar_pct = QLabel("--", objectName="bar_pct")
-        self.mini = QProgressBar(objectName="mini_progress")
-        self.mini.setTextVisible(False)
-        self.mini.setRange(0, 100)
-        self.mini.setFixedWidth(36)
-        self.bar_days = QLabel("", objectName="bar_days")
-        self.pin = PinButton(self._pinned)
+        self._lay = QHBoxLayout(self)
+        self._lay.setSpacing(6)
+        self.content = PillContent(self)
+        self.pin = PinButton(self._pinned, self.theme)
         self.pin.toggled.connect(self._set_pinned)
-        row.addWidget(self.dot, 0, Qt.AlignVCenter)
-        row.addWidget(self.bar_pct, 0, Qt.AlignVCenter)
-        row.addWidget(self.mini, 0, Qt.AlignVCenter)
-        row.addWidget(self.bar_days, 0, Qt.AlignVCenter)
-        row.addWidget(self.pin, 0, Qt.AlignVCenter)
-        lay.addWidget(self.bar_row)
-        self.setGeometry(self.x(), self.y(), self._bar_width(), COLLAPSED_H)
-        self._build_popup()
+        self.pin.hide()  # 默认隐藏，鼠标移到小窗上才出现
+        self._lay.addWidget(self.content, 1)
+        self._lay.addWidget(self.pin, 0, Qt.AlignVCenter)
 
-    def _build_popup(self) -> None:
-        flags = Qt.Tool | Qt.FramelessWindowHint
+        pflags = Qt.Tool | Qt.FramelessWindowHint
         if self._pinned:
-            flags |= Qt.WindowStaysOnTopHint
-        self.popup = PanelPopup(self, flags)
-        self.popup.setAttribute(Qt.WA_TranslucentBackground)
-        self.popup.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.popup.setFixedWidth(PANEL_W)
-        outer = QVBoxLayout(self.popup)
-        outer.setContentsMargins(0, 0, 0, 0)
-        shell = QFrame(self.popup, objectName="shell")
-        shell.setStyleSheet(SHELL_QSS)
-        shadow = QGraphicsDropShadowEffect(shell)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 7)
-        shadow.setColor(QColor(0, 0, 0, 150))
-        shell.setGraphicsEffect(shadow)
-        outer.addWidget(shell)
-
-        pl = QVBoxLayout(shell)
-        pl.setContentsMargins(12, 10, 12, 12)
-        pl.setSpacing(8)
-
-        header = QVBoxLayout()
-        header.setSpacing(2)
-        self.caption = QLabel("周限额剩余", objectName="caption")
-        head_row = QHBoxLayout()
-        head_row.setSpacing(8)
-        self.pct = QLabel("--", objectName="pct")
-        self.countdown_wrap = QLabel("", objectName="countdown")
-        head_row.addWidget(self.pct)
-        head_row.addStretch(1)
-        head_row.addWidget(self.countdown_wrap, 0, Qt.AlignBottom)
-        header.addWidget(self.caption)
-        header.addLayout(head_row)
-        pl.addLayout(header)
-
-        self.progress = QProgressBar(objectName="bar_progress")
-        self.progress.setTextVisible(False)
-        self.progress.setRange(0, 100)
-        pl.addWidget(self.progress)
-
-        # 2×2 卡片网格：上排预估、下排 token 视角
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        self.wd_card = self._make_card("工作日节奏")
-        self.ed_card = self._make_card("每天都在用")
-        self.wd_card.setToolTip("按周一至周五全天 24 小时估算；周末不计")
-        self.ed_card.setToolTip("按每天 24 小时估算，含周末")
-        row1.addWidget(self.wd_card)
-        row1.addWidget(self.ed_card)
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        self.tok_card = self._make_card("本周期 Token")
-        self.eq_card = self._make_card("套餐换算 · 实测")
-        self.eq_card.setToolTip("最近 1%：used% 从当前值减 1 到当前值实际消耗的 token"
-                                "（含缓存输入与推理）；曲线为最近最多 100 个完整 1%，"
-                                "虚线为整体中位，点线为额度周分界")
-        self.eq_spark = Sparkline()
-        self.eq_card.layout().addWidget(self.eq_spark)
-        row2.addWidget(self.tok_card)
-        row2.addWidget(self.eq_card)
-        grid = QVBoxLayout()
-        grid.setSpacing(8)
-        grid.addLayout(row1)
-        grid.addLayout(row2)
-        pl.addLayout(grid)
-
-        self.extra = QLabel("", objectName="muted")
-        self.footer = QLabel("", objectName="muted")
-        self.extra.setWordWrap(True)
-        self.footer.setWordWrap(True)
-        self.extra.setToolTip(
-            "近 1 小时推理吞吐：每次模型响应的输出 token（含推理、正文和工具调用参数）"
-            "÷ 从首个输出项到响应结束的生成时长；不含工具执行与挂机；"
-            "排除内部安全复核模型；多对话取中位，生成不足 3 秒的短对话不计")
-        pl.addWidget(self.extra)
-        pl.addWidget(self.footer)
-
-        self.popup.adjustSize()
+            pflags |= Qt.WindowStaysOnTopHint
+        self.popup = PanelPopup(self, pflags)
         self.popup.hide()
+        self._sync_pill_margins()
+        self._resize_pill(anchor_right=False)
 
-    def _make_card(self, title: str) -> QFrame:
-        card = QFrame(objectName="card")
-        v = QVBoxLayout(card)
-        v.setContentsMargins(10, 8, 10, 8)
-        v.setSpacing(3)
-        v.addWidget(QLabel(title, objectName="card_title"))
-        card.main_label = QLabel("--", objectName="card_main")
-        card.main_label.setWordWrap(True)
-        card.sub_label = QLabel("", objectName="card_sub")
-        card.sub_label.setWordWrap(True)
-        v.addWidget(card.main_label)
-        v.addWidget(card.sub_label)
-        return card
+    def _sync_pill_margins(self) -> None:
+        pad = self.theme.shadow_pad
+        left = pad + (10 if self.theme.is_instrument else 7)
+        right = pad + (8 if self.pin.isVisible() else (12 if self.theme.is_instrument else 14))
+        self._lay.setContentsMargins(left, pad, right, pad)
 
-    def _bar_width(self) -> int:
-        return max(112, self.bar_row.sizeHint().width() + 26)
+    def _pill_shell_rect(self) -> QRectF:
+        pad = float(self.theme.shadow_pad)
+        return QRectF(pad, pad, max(1.0, self.width() - 2.0 * pad), float(self.theme.pill_height))
+
+    def _resize_pill(self, anchor_right: bool = True) -> None:
+        self._sync_pill_margins()
+        m = self._lay.contentsMargins()
+        cw = self.content.ideal_width()
+        self.content.setFixedSize(cw, self.theme.pill_height)
+        pin_w = (self.pin.width() + self._lay.spacing()) if self.pin.isVisible() else 0
+        new_w = m.left() + cw + pin_w + m.right()
+        new_h = self.theme.pill_height + 2 * self.theme.shadow_pad
+        if self.width() == new_w and self.height() == new_h:
+            return
+        old_right = self.x() + self.width()
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        keep_right = False
+        if anchor_right and screen is not None:
+            keep_right = self.geometry().center().x() >= screen.availableGeometry().center().x()
+        self.resize(new_w, new_h)
+        if keep_right:
+            self.move(self._clamp_pos(QPoint(old_right - new_w, self.y())))
+        elif screen is not None:
+            self.move(self._clamp_pos(self.pos()))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        self.theme.paint_shell(p, self, self._pill_shell_rect(), self.theme.pill_radius)
 
     # ---- 托盘 ----
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(QIcon(str(APP_ICON)), self)
-        self.tray.setToolTip("Codex Quota Widget")
+        self.tray.setToolTip("Codex + Antigravity Quota Widget")
         self.tray.activated.connect(self._on_tray_activated)
         m = QMenu()
-        m.setStyleSheet(SHELL_QSS)
         self.tray_show = m.addAction("显示悬浮条")
         self.tray_show.setCheckable(True)
         self.tray_show.setChecked(True)
@@ -472,20 +1117,48 @@ class QuotaWidget(QWidget):
         self.tray_pin.setCheckable(True)
         self.tray_pin.setChecked(self._pinned)
         self.tray_pin.toggled.connect(self._set_pinned)
+        m.addSeparator()
+        self.tray_theme_menu = self._populate_theme_menu(m.addMenu("外观"))
+        m.addSeparator()
         m.addAction("立即刷新", self._refresh)
         m.addAction("打开用量页", lambda: QDesktopServices.openUrl(QUrl(USAGE_PAGE)))
         m.addSeparator()
         m.addAction("退出", QApplication.quit)
         m.aboutToShow.connect(self._sync_tray_menu)
         self.tray_menu = m
+        self._apply_menu_style(m)
         self.tray.setContextMenu(m)
         self.tray.show()
 
+    def _populate_theme_menu(self, menu: QMenu) -> QMenu:
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        menu._theme_actions = {}  # type: ignore[attr-defined]
+        for tid in THEME_ORDER:
+            act = menu.addAction(THEME_LABELS[tid])
+            act.setCheckable(True)
+            act.setChecked(tid == self.theme_id)
+            act.triggered.connect(lambda _checked, t=tid: self.set_theme(t))
+            group.addAction(act)
+            menu._theme_actions[tid] = act  # type: ignore[attr-defined]
+        return menu
+
+    def _apply_menu_style(self, menu: QMenu) -> None:
+        qss = self.theme.menu_qss()
+        menu.setStyleSheet(qss)
+        for sub in menu.findChildren(QMenu):
+            sub.setStyleSheet(qss)
+
     def _sync_tray_menu(self) -> None:
-        for act, value in ((self.tray_show, self.isVisible()),
-                           (self.tray_pin, self._pinned)):
+        if self.tray is None:
+            return
+        for act, value in ((self.tray_show, self.isVisible()), (self.tray_pin, self._pinned)):
             act.blockSignals(True)
             act.setChecked(value)
+            act.blockSignals(False)
+        for tid, act in self.tray_theme_menu._theme_actions.items():  # type: ignore[attr-defined]
+            act.blockSignals(True)
+            act.setChecked(tid == self.theme_id)
             act.blockSignals(False)
 
     def _on_tray_activated(self, reason) -> None:
@@ -506,13 +1179,33 @@ class QuotaWidget(QWidget):
         if self.refresh_callback:
             self.refresh_callback()
 
+    # ---- 主题切换 ----
+    def set_theme(self, theme_id: str) -> None:
+        new_theme = get_theme(theme_id)
+        self.theme = new_theme
+        self.pin.set_theme(new_theme)
+        if self.tray is not None:
+            self._apply_menu_style(self.tray_menu)
+        settings = load_settings()
+        settings["theme"] = new_theme.id
+        save_settings(settings)
+        self._apply_state()
+
+    def toggle_row(self, pool_id: str) -> None:
+        self.open_pool_id = None if self.open_pool_id == pool_id else pool_id
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
+        if self._expanded:
+            self._place_popup()
+
     # ---- 位置与生命周期 ----
     def _clamp_pos(self, pos: QPoint) -> QPoint:
-        """把左上角限制在当前屏幕可用区域内，避免拖出屏幕后“消失”。"""
         screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is None:
+            return pos
         g = screen.availableGeometry()
-        x = min(max(pos.x(), g.left()), max(g.left(), g.right() - self.width() + 1))
-        y = min(max(pos.y(), g.top()), max(g.top(), g.bottom() - self.height() + 1))
+        pad = self.theme.shadow_pad
+        x = min(max(pos.x(), g.left() - pad), max(g.left() - pad, g.right() - self.width() + pad + 1))
+        y = min(max(pos.y(), g.top() - pad), max(g.top() - pad, g.bottom() - self.height() + pad + 1))
         return QPoint(x, y)
 
     def _restore_pos(self) -> None:
@@ -520,9 +1213,10 @@ class QuotaWidget(QWidget):
         if isinstance(pos, list) and len(pos) == 2:
             self.move(self._clamp_pos(QPoint(int(pos[0]), int(pos[1]))))
         else:
-            g = QApplication.primaryScreen().availableGeometry()
-            self.move(self._clamp_pos(QPoint(g.right() - self._bar_width() - 16,
-                                             g.bottom() - 80)))
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                g = screen.availableGeometry()
+                self.move(self._clamp_pos(QPoint(g.right() - self.width() - 4, g.bottom() - 84)))
 
     def closeEvent(self, event) -> None:
         settings = load_settings()
@@ -543,27 +1237,33 @@ class QuotaWidget(QWidget):
         save_settings(settings)
 
     def _apply_pin(self) -> None:
-        """用原生 API 切换 Z 序，避免 setWindowFlag 重新 show 造成闪动。"""
         for win in (self, getattr(self, "popup", None)):
             if win is None:
                 continue
             ctypes.windll.user32.SetWindowPos(
                 ctypes.c_void_p(int(win.winId())),
-                ctypes.c_void_p(-1 if self._pinned else -2),  # TOPMOST / NOTOPMOST
+                ctypes.c_void_p(-1 if self._pinned else -2),
                 0, 0, 0, 0,
-                0x0001 | 0x0002 | 0x0010,  # NOSIZE | NOMOVE | NOACTIVATE
+                0x0001 | 0x0002 | 0x0010,
             )
 
     # ---- 展开 / 收起 ----
     def enterEvent(self, event) -> None:
+        if self.pin.isHidden():
+            self.pin.show()
+            self._resize_pill(anchor_right=True)
         self._expand()
 
     def leaveEvent(self, event) -> None:
+        if not self._menu_open and not self.pin.isHidden():
+            self.pin.hide()
+            self._resize_pill(anchor_right=True)
         self._collapse_timer.start()
 
     def _expand(self) -> None:
         self._collapse_timer.stop()
         self._expanded = True
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
         self._place_popup()
         if self.popup.isHidden():
             self.popup.setWindowOpacity(0.0)
@@ -575,7 +1275,7 @@ class QuotaWidget(QWidget):
         self.popup.raise_()
 
     def _try_collapse(self) -> None:
-        if not self._expanded:
+        if not self._expanded or self._menu_open:
             return
         if self.underMouse() or self.popup.underMouse():
             return
@@ -593,25 +1293,32 @@ class QuotaWidget(QWidget):
             self.popup.hide()
 
     def _place_popup(self) -> None:
-        """悬浮条不动；面板优先放下方，空间不够就放上方，并限制在屏幕内。"""
         self.popup.adjustSize()
-        pw, ph = self.popup.width(), self.popup.height()
+        pad = self.theme.shadow_pad
+        pw_vis = self.popup.width() - 2 * pad
+        ph_vis = self.popup.height() - 2 * pad
+        bar_l = self.x() + pad
+        bar_r = self.x() + self.width() - pad
+        bar_t = self.y() + pad
+        bar_b = self.y() + self.height() - pad
+
         screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        if screen is None:
+            self.popup.move(bar_l - pad, bar_b + 6 - pad)
+            return
         g = screen.availableGeometry()
-        bar = self.geometry()
+        vx = bar_l
+        if vx + pw_vis > g.right() + 1:
+            vx = bar_r - pw_vis
+        vx = max(g.left(), min(vx, g.right() - pw_vis + 1))
 
-        x = bar.left()
-        if x + pw > g.right() + 1:
-            x = bar.right() - pw + 1
-        x = max(g.left(), min(x, g.right() - pw + 1))
+        vy = bar_b + 6
+        if vy + ph_vis > g.bottom() + 1:
+            vy = bar_t - ph_vis - 6
+        vy = max(g.top(), min(vy, g.bottom() - ph_vis + 1))
+        self.popup.move(vx - pad, vy - pad)
 
-        y = bar.bottom() + 4
-        if y + ph > g.bottom() + 1:
-            y = bar.top() - ph - 4
-        y = max(g.top(), min(y, g.bottom() - ph + 1))
-        self.popup.move(x, y)
-
-    # ---- 拖动 / 点击 / 菜单 ----
+    # ---- 拖动 / 点击 / 右键菜单 ----
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.LeftButton:
             self._press_pos = (e.globalPosition().toPoint(), self.pos())
@@ -625,6 +1332,7 @@ class QuotaWidget(QWidget):
         if self._dragging or delta.manhattanLength() > 4:
             self._dragging = True
             self.move(self._clamp_pos(origin + delta))
+            self.update()
             if self._expanded:
                 self._place_popup()
 
@@ -635,165 +1343,78 @@ class QuotaWidget(QWidget):
         self._dragging = False
 
     def contextMenuEvent(self, e) -> None:
+        self.show_context_menu(e.globalPos())
+
+    def show_context_menu(self, global_pos: QPoint) -> None:
+        self._menu_open = True
+        self._collapse_timer.stop()
         m = QMenu(self)
-        m.setStyleSheet(SHELL_QSS)
         if self.refresh_callback:
-            m.addAction("立即刷新", self.refresh_callback)
+            m.addAction("立即刷新", self._refresh)
+        m.addAction("打开用量页", lambda: QDesktopServices.openUrl(QUrl(USAGE_PAGE)))
+        m.addSeparator()
+        self._populate_theme_menu(m.addMenu("外观"))
+        m.addSeparator()
         pin_action = m.addAction("窗口置顶")
         pin_action.setCheckable(True)
         pin_action.setChecked(self._pinned)
         pin_action.toggled.connect(self._set_pinned)
-        m.addAction("打开用量页", lambda: QDesktopServices.openUrl(QUrl(USAGE_PAGE)))
         m.addAction("收起到托盘", lambda: self._set_visible(False))
         m.addSeparator()
         m.addAction("退出", QApplication.quit)
-        m.exec(e.globalPos())
+        self._apply_menu_style(m)
+        try:
+            m.exec(global_pos)
+        finally:
+            self._menu_open = False
+            if not self.underMouse() and not self.pin.isHidden():
+                self.pin.hide()
+                self._resize_pill(anchor_right=True)
+            if not self.underMouse() and not self.popup.underMouse():
+                self._collapse_timer.start()
 
-    # ---- 数据 ----
-    def submit(self, snapshot: UsageSnapshot) -> None:
-        self.updated.emit(snapshot)  # 任意线程可调用
+    # ---- 线程安全数据入口 ----
+    def submit_codex(self, snapshot: UsageSnapshot) -> None:
+        self.codex_updated.emit(snapshot)
 
-    def _on_snapshot(self, snap: UsageSnapshot) -> None:
+    def submit_agy(self, pools: Dict[str, PoolSnapshot]) -> None:
+        self.agy_updated.emit(pools)
+
+    def submit_agy_error(self, err: str, ts: float) -> None:
+        self.agy_failed.emit(err, ts)
+
+    def submit_telemetry(self, pool_id: str, telemetry: PoolTelemetry) -> None:
+        self.telemetry_updated.emit(pool_id, telemetry)
+
+    def _on_codex(self, snap: UsageSnapshot) -> None:
         if snap.weekly is not None:
-            append_sample(snap)
-            self._snapshot = snap
-        elif self._snapshot is None:
-            self._snapshot = snap
-        else:  # 拉取失败：保留上次数据，带上错误标记
-            self._snapshot = UsageSnapshot(
-                fetched_at=self._snapshot.fetched_at,
-                weekly=self._snapshot.weekly,
-                five_hour=self._snapshot.five_hour,
-                error=snap.error,
-            )
+            append_sample(snap, pool="codex")
+            self.store.record_codex_success(snap)
+        else:
+            self.store.record_codex_error(snap.error or "Codex 拉取失败", snap.fetched_at)
         self._apply_state()
 
-    def submit_tokens(self, stats: dict) -> None:
-        self.tokens_updated.emit(stats)  # 任意线程可调用
-
-    def _on_tokens(self, stats: dict) -> None:
-        self._tokens = stats
+    def _on_agy(self, pools: Dict[str, PoolSnapshot]) -> None:
+        for psnap in pools.values():
+            append_sample(psnap)
+        self.store.record_agy_success(pools)
         self._apply_state()
 
-    def _render_tokens(self, remain: float) -> None:
-        t = self._tokens
-        if t is None:
-            self.tok_card.main_label.setText("扫描中…")
-            self.tok_card.main_label.setStyleSheet(f"color: {TEXT_MAIN};")
-            self.tok_card.sub_label.setText("")
-            self.eq_spark.hide()
-            return
-        hit = t.get("hit_rate")
-        if hit is None:
-            self.tok_card.main_label.setText("--")
-            self.tok_card.main_label.setStyleSheet(f"color: {TEXT_MAIN};")
-        else:
-            c = COLOR_GREEN if hit >= 0.6 else (COLOR_AMBER if hit >= 0.3 else COLOR_RED)
-            self.tok_card.main_label.setText(f"缓存命中 {hit * 100:.0f}%")
-            self.tok_card.main_label.setStyleSheet(f"color: {c};")
-        self.tok_card.sub_label.setText(
-            f"入 {fmt_tok(t['in_t'])} · 缓存 {fmt_tok(t['cached'])} · 出 {fmt_tok(t['out'])}"
-        )
-        last = t.get("per_pct_last")
-        med = t.get("per_pct_med")
-        self.eq_card.main_label.setStyleSheet(f"color: {TEXT_MAIN};")
-        if last:
-            self.eq_card.main_label.setText(f"最近 1% ≈ {fmt_tok(last)}")
-            sub = []
-            if med:
-                sub.append(f"近8%中位 {fmt_tok(med)}")
-            sub.append(f"剩余 ≈ {fmt_tok((med or last) * remain)}")
-            self.eq_card.sub_label.setText(" · ".join(sub))
-        else:
-            self.eq_card.main_label.setText("校准中")
-            self.eq_card.sub_label.setText("等 used% 走过 1 个点")
-        self.eq_spark.set_series(t.get("eq_series") or [])
+    def _on_agy_failed(self, err: str, ts: float) -> None:
+        self.store.record_agy_error(err, now=ts)
+        self._apply_state()
 
-    def _set_collapsed(self, color: str, main: str, days: str, progress: int) -> None:
-        self.dot.set_color(color)
-        self.bar_pct.setText(main)
-        self.bar_days.setText(days)
-        self.mini.setValue(progress)
-        self.mini.setStyleSheet(_progress_qss(color, "#mini_progress"))
+    def _on_telemetry(self, pool_id: str, telemetry: PoolTelemetry) -> None:
+        self.store.set_telemetry(pool_id, telemetry)
+        self._apply_state()
 
     def _apply_state(self) -> None:
-        snap = self._snapshot
-        if snap is None:
-            self._set_collapsed(TEXT_MUTED, "加载中…", "", 0)
-            return
-        if snap.weekly is None:
-            err = snap.error or ""
-            if ("未找到" in err) or ("令牌" in err) or ("登录" in err):
-                self._set_collapsed(COLOR_RED, "未登录", "", 0)
-                self.footer.setText(f"未登录：{err}")
-            else:
-                self._set_collapsed(TEXT_MUTED, "离线", "", 0)
-                self.footer.setText(f"拉取失败：{err[:60]}" if err else "拉取失败")
-            return
-
-        w = snap.weekly
-        remain = 100.0 - w.used_pct
-        color = TEXT_MUTED if snap.error else _status_color(remain)
-        days_txt = ""
-        if w.resets_at:
-            d = max((datetime.fromtimestamp(w.resets_at) - datetime.now()).total_seconds() / 86400, 0.0)
-            days_txt = f"{d:.1f}d" + ("!" if snap.error else "")
-        self._set_collapsed(color, f"{remain:.0f}%", days_txt, int(remain))
-
-        self.pct.setText(f"{remain:.0f}%")
-        self.pct.setStyleSheet(f"color: {color};")
-        self.progress.setValue(int(remain))
-        self.progress.setStyleSheet(_progress_qss(color, "#bar_progress"))
-        self.countdown_wrap.setText(f"重置 {_fmt_countdown(w.resets_at)}")
-
-        self._forecast = None
-        if w.resets_at:
-            self._forecast = forecast(
-                w.used_pct,
-                datetime.fromtimestamp(w.resets_at),
-                w.window_minutes,
-                history_samples=load_samples(),
-            )
-        if self._forecast:
-            f = self._forecast
-            self._fill_card(self.wd_card, f.working_day, f.remaining_wd_h, "个工作日",
-                            "" if f.fallback_wd else "按历史速率")
-            self._fill_card(self.ed_card, f.every_day, f.remaining_all_h, "天", "")
-        self._render_tokens(remain)
-        parts = []
-        if snap.five_hour:
-            parts.append(f"5h 剩 {100 - snap.five_hour.used_pct:.0f}%")
-        t = self._tokens or {}
-        speed, convs = t.get("speed"), t.get("speed_convs") or 0
-        if speed:
-            if convs > 1:
-                parts.append(f"推理 ≈{speed:.0f} tok/s/对话 · {convs} 个对话")
-            else:
-                parts.append(f"推理 ≈{speed:.0f} tok/s")
-        extra = " · ".join(parts)
-        self.extra.setText(extra)
-        self.extra.setVisible(bool(extra))
-        ts = datetime.fromtimestamp(snap.fetched_at).strftime("%H:%M")
-        err_txt = (snap.error[:60] + "…") if snap.error and len(snap.error) > 60 else (snap.error or "")
-        self.footer.setText(f"更新 {ts}" + (f" · {err_txt}" if err_txt else ""))
-        w = self._bar_width()
-        if self.width() != w:
-            self.resize(w, COLLAPSED_H)
+        self.view_model = self.store.build_view_model(
+            history_loader=lambda pid: load_samples(days=14.0, pool=pid),
+        )
+        self._resize_pill(anchor_right=True)
+        self.content.update()
+        self.update()
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
         if self._expanded:
             self._place_popup()
-
-    def _fill_card(self, card, sc, remaining_h: float, unit: str, tag: str) -> None:
-        sub = ""
-        if sc.end_remaining_pct >= 0:
-            card.main_label.setText(f"结余 {sc.end_remaining_pct:.0f}%")
-            card.main_label.setStyleSheet(f"color: {COLOR_GREEN};")
-        else:
-            ahead = max(0.0, remaining_h - sc.hours_left)
-            card.main_label.setText(f"超 {-sc.end_remaining_pct:.0f}%")
-            card.main_label.setStyleSheet(f"color: {COLOR_RED};")
-            if ahead > 0:
-                sub += f"提前{ahead:.0f}h用完 · "
-        sub += f"撑 {sc.days_left:.1f} {unit}"
-        if tag:
-            sub += f" · {tag}"
-        card.sub_label.setText(sub)

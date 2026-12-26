@@ -6,6 +6,7 @@ from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPat
 from PySide6.QtWidgets import QApplication
 
 from themes import THEME_LABELS, THEME_ORDER, get_theme
+from themes.base import parse_color
 from themes.icons import (
     draw_activity_rings,
     draw_chevron,
@@ -50,7 +51,19 @@ class TestThemeRegistry(unittest.TestCase):
             self.assertEqual(th.id, tid)
             self.assertIn(tid, THEME_LABELS)
             self.assertTrue(th.menu_qss())
+            # 所有颜色令牌必须能解析为有效的 QColor
+            for attr in ("text_main", "text_sub", "text_faint", "accent_red",
+                         "accent_warn", "pin_active", "pin_inactive",
+                         "divider_color", "spark_median_color"):
+                c = parse_color(getattr(th, attr))
+                self.assertTrue(c.isValid(), f"{tid}.{attr} invalid: {getattr(th, attr)}")
         self.assertEqual(get_theme("nonexistent").id, "dark_glass")
+
+    def test_parse_color_rgba(self):
+        c = parse_color("rgba(255, 255, 255, 0.72)")
+        self.assertTrue(c.isValid())
+        self.assertEqual((c.red(), c.green(), c.blue()), (255, 255, 255))
+        self.assertAlmostEqual(c.alpha(), 184, delta=1)
 
 
 class TestWallpaperBlur(unittest.TestCase):

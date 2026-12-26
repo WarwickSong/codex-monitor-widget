@@ -40,8 +40,8 @@ class InstrumentTheme(Theme):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        for spread, alpha in ((9.0, 22), (4.5, 36), (1.5, 48)):
-            srect = rect.adjusted(-spread * 0.5, spread * 0.25, spread * 0.5, spread * 0.7)
+        for spread, alpha in ((11.0, 6), (8.0, 9), (5.5, 13), (3.5, 17), (1.8, 22), (0.8, 26)):
+            srect = rect.adjusted(-spread * 0.45, spread * 0.20, spread * 0.45, spread * 0.6)
             sp = QPainterPath()
             sp.addRoundedRect(srect, radius + spread * 0.2, radius + spread * 0.2)
             painter.fillPath(sp, QColor(0, 0, 0, alpha))
