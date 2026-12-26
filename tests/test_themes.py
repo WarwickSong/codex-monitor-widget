@@ -149,6 +149,40 @@ class TestLiveBackdrop(unittest.TestCase):
         mgr.shutdown()
         w.close()
 
+    def test_worker_thread_delivers_frame_for_64bit_widget_id(self):
+        import time
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QWidget
+
+        mgr = LiveBackdropManager()
+        w = QWidget()
+        w.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        w.setAttribute(Qt.WA_TranslucentBackground)
+        w.resize(160, 80)
+        w.move(100, 100)
+        w.show()
+        _APP.processEvents()
+
+        def fake_capture(_x, _y, cw, ch):
+            # 实色 #336699 BGRA
+            return bytes((0x99, 0x66, 0x33, 0xFF)) * (cw * ch)
+
+        try:
+            with patch("themes.live_backdrop.capture_screen_bgra", side_effect=fake_capture):
+                mgr.register(w)
+                mgr.set_enabled(True)
+                deadline = time.monotonic() + 1.5
+                while id(w) not in mgr._frames and time.monotonic() < deadline:
+                    _APP.processEvents()
+                    time.sleep(0.02)
+            self.assertIn(id(w), mgr._frames)
+            pm, lum = mgr._frames[id(w)]
+            self.assertFalse(pm.isNull())
+            self.assertTrue(40.0 < lum < 180.0)
+        finally:
+            mgr.shutdown()
+            w.close()
+
 
 class TestIconsAndPrimitives(unittest.TestCase):
     def test_all_vector_primitives_render_without_error(self):

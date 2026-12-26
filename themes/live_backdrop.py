@@ -223,12 +223,13 @@ def blur_bgra_frame(
 class LiveBackdropManager(QObject):
     """管理透明玻璃主题下的窗口捕获排除与后台实时背景模糊刷新。"""
 
-    frame_captured = Signal(int, bytes, int, int, int, int, int, int)
+    frame_captured = Signal(object)
 
     def __init__(self) -> None:
         super().__init__()
         self._widgets: Dict[int, weakref.ReferenceType[QWidget]] = {}
         self._targets: Dict[int, Tuple[int, bool]] = {}  # wid -> (hwnd, should_capture)
+        self._affinity: Dict[int, Tuple[int, bool]] = {}  # wid -> (hwnd, excluded)
         self._lock = threading.Lock()
         self._frames: Dict[int, Tuple[QPixmap, float]] = {}
         self._last_raw: Dict[int, Tuple[int, int, int, int, bytes]] = {}
@@ -248,6 +249,7 @@ class LiveBackdropManager(QObject):
         wid = id(widget)
         self._widgets.pop(wid, None)
         self._frames.pop(wid, None)
+        self._affinity.pop(wid, None)
         with self._lock:
             self._targets.pop(wid, None)
             self._last_raw.pop(wid, None)
@@ -257,12 +259,18 @@ class LiveBackdropManager(QObject):
         wid = id(widget)
         if wid not in self._widgets:
             return
-        set_exclude_from_capture(widget, self._enabled)
         try:
             hwnd = int(widget.winId())
             vis = bool(self._enabled and widget.isVisible())
         except RuntimeError:
             return
+        want = (hwnd, self._enabled)
+        if self._affinity.get(wid) != want:
+            ok = set_exclude_from_capture(widget, self._enabled)
+            if ok and self._enabled:
+                self._affinity[wid] = want
+            else:
+                self._affinity.pop(wid, None)
         with self._lock:
             self._targets[wid] = (hwnd, vis)
 
@@ -316,6 +324,7 @@ class LiveBackdropManager(QObject):
             if w is not None:
                 set_exclude_from_capture(w, False)
         self._frames.clear()
+        self._affinity.clear()
         with self._lock:
             self._targets.clear()
             self._last_raw.clear()
@@ -346,17 +355,8 @@ class LiveBackdropManager(QObject):
         painter.restore()
         return lum
 
-    def _on_frame_captured(
-        self,
-        wid: int,
-        buf: bytes,
-        cw: int,
-        ch: int,
-        pad_x: int,
-        pad_y: int,
-        rw: int,
-        rh: int,
-    ) -> None:
+    def _on_frame_captured(self, payload: tuple) -> None:
+        wid, buf, cw, ch, pad_x, pad_y, rw, rh = payload
         if not self._enabled:
             return
         wref = self._widgets.get(wid)
@@ -383,29 +383,32 @@ class LiveBackdropManager(QObject):
                 for wid, hwnd in items:
                     if self._stopped or not self._enabled:
                         break
-                    rect = get_window_phys_rect(hwnd)
-                    if rect is None:
-                        continue
-                    rx, ry, rw, rh = rect
-                    cx = max(vx, rx - BLEED_PHYS)
-                    cy = max(vy, ry - BLEED_PHYS)
-                    cx2 = min(vx + vw, rx + rw + BLEED_PHYS)
-                    cy2 = min(vy + vh, ry + rh + BLEED_PHYS)
-                    cw, ch = cx2 - cx, cy2 - cy
-                    if cw <= 4 or ch <= 4:
-                        continue
-                    buf = capture_screen_bgra(cx, cy, cw, ch)
-                    if not buf:
-                        continue
-                    # 全零画面（锁屏或安全桌面）跳过，保留上一有效帧或回退
-                    if buf[:64] == b"\x00" * 64 and not any(buf[::4096]):
-                        continue
-                    sig = (rx, ry, rw, rh, buf)
-                    with self._lock:
-                        if self._last_raw.get(wid) == sig:
+                    try:
+                        rect = get_window_phys_rect(hwnd)
+                        if rect is None:
                             continue
-                        self._last_raw[wid] = sig
-                    self.frame_captured.emit(wid, buf, cw, ch, rx - cx, ry - cy, rw, rh)
+                        rx, ry, rw, rh = rect
+                        cx = max(vx, rx - BLEED_PHYS)
+                        cy = max(vy, ry - BLEED_PHYS)
+                        cx2 = min(vx + vw, rx + rw + BLEED_PHYS)
+                        cy2 = min(vy + vh, ry + rh + BLEED_PHYS)
+                        cw, ch = cx2 - cx, cy2 - cy
+                        if cw <= 4 or ch <= 4:
+                            continue
+                        buf = capture_screen_bgra(cx, cy, cw, ch)
+                        if not buf:
+                            continue
+                        # 全零画面（锁屏或安全桌面）跳过，保留上一有效帧或回退
+                        if buf[:64] == b"\x00" * 64 and not any(buf[::4096]):
+                            continue
+                        sig = (rx, ry, rw, rh, buf)
+                        with self._lock:
+                            if self._last_raw.get(wid) == sig:
+                                continue
+                            self._last_raw[wid] = sig
+                        self.frame_captured.emit((wid, buf, cw, ch, rx - cx, ry - cy, rw, rh))
+                    except Exception:
+                        continue
             wait_sec = 0.025 if self._urgent else 0.095
             self._wake.wait(wait_sec)
             self._wake.clear()
