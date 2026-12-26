@@ -260,7 +260,7 @@ class LiveBackdropManager(QObject):
         set_exclude_from_capture(widget, self._enabled)
         try:
             hwnd = int(widget.winId())
-            vis = bool(self._enabled and widget.isVisible() and widget.windowOpacity() > 0.03)
+            vis = bool(self._enabled and widget.isVisible())
         except RuntimeError:
             return
         with self._lock:
@@ -296,7 +296,7 @@ class LiveBackdropManager(QObject):
             if w is not None:
                 try:
                     hwnd = int(w.winId())
-                    vis = bool(w.isVisible() and w.windowOpacity() > 0.03)
+                    vis = bool(w.isVisible())
                     with self._lock:
                         self._targets[id(w)] = (hwnd, vis)
                 except RuntimeError:

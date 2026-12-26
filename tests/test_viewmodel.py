@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 from pools import PoolSnapshot
 from usage import RateWindow, UsageSnapshot
-from viewmodel import PoolTelemetry, QuotaStore, fmt_reset_5h, normalize_error
+from viewmodel import PoolTelemetry, QuotaStore, build_trend_series, fmt_reset_5h, normalize_error
 
 
 class TestErrorAndFormatting(unittest.TestCase):
@@ -161,6 +161,32 @@ class TestQuotaStore(unittest.TestCase):
         store.set_telemetry("codex", PoolTelemetry(per_pct_last=500_000, per_pct_med=300_000))
         vm = store.build_view_model(now=now)
         self.assertAlmostEqual(vm.pools[0].remain_equiv_tokens, 60.0 * 300_000)
+
+    def test_build_trend_series_prepends_window_open_100_anchor_and_live_point(self):
+        now = datetime(2026, 12, 26, 21, 30).timestamp()
+        # Window opened 4.5h ago (resets in 7d - 4.5h)
+        resets_at = int(now + 7 * 86400 - int(4.5 * 3600))
+        store = QuotaStore()
+        store.record_agy_success({
+            "gemini": PoolSnapshot(
+                pool_id="gemini", label="Gemini", fetched_at=now,
+                weekly=RateWindow(6.0, 10080, resets_at),
+            ),
+            "claude": PoolSnapshot(
+                pool_id="claude", label="Claude Opus", fetched_at=now,
+                weekly=RateWindow(50.0, 10080, resets_at),
+            ),
+        }, now)
+        vm = store.build_view_model(now=now)
+        series = build_trend_series(vm, raw_trend={"gemini": [(now - 300, 94.2)]}, span_sec=86400.0, now=now)
+        # Gemini gets (window_start, 100.0), (now-300, 94.2), (now, 94.0)
+        self.assertGreaterEqual(len(series["gemini"]), 3)
+        self.assertAlmostEqual(series["gemini"][0][1], 100.0)
+        self.assertAlmostEqual(series["gemini"][-1][1], 94.0)
+        # Claude had 0 raw polls yet, still gets (window_start, 100.0) -> (now, 50.0)
+        self.assertEqual(len(series["claude"]), 2)
+        self.assertAlmostEqual(series["claude"][0][1], 100.0)
+        self.assertAlmostEqual(series["claude"][1][1], 50.0)
 
 
 if __name__ == "__main__":

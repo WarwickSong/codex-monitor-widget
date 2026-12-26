@@ -95,7 +95,7 @@ class TestWidgetUI(unittest.TestCase):
         _APP.processEvents()
         self.assertTrue(self.w.pin.isHidden())
 
-    def test_row_expand_grows_popup_and_shows_claude_shared_note(self):
+    def test_row_expand_grows_popup_and_collapsing_shrinks_popup_back(self):
         self._populate_burst()
         self.w._expand()
         _APP.processEvents()
@@ -103,12 +103,30 @@ class TestWidgetUI(unittest.TestCase):
         self.w.toggle_row("claude")
         _APP.processEvents()
         self.assertEqual(self.w.open_pool_id, "claude")
-        self.assertGreater(self.w.popup.height(), collapsed_h)
+        expanded_h = self.w.popup.height()
+        self.assertGreater(expanded_h, collapsed_h)
         row = self.w._row_widgets["claude"]
         self.assertIn("与同组其他模型共用额度", row.detail_text_for_test())
         self.w.toggle_row("claude")
         _APP.processEvents()
         self.assertIsNone(self.w.open_pool_id)
+        self.assertEqual(self.w.popup.height(), collapsed_h)
+
+    def test_multi_pool_trend_card_toggles_range_and_renders_all_themes(self):
+        self._populate_burst()
+        self.w._expand()
+        _APP.processEvents()
+        trend_card = self.w.popup.trend_card
+        self.assertEqual(trend_card.range_key, "24h")
+        trend_card.toggle_range()
+        _APP.processEvents()
+        self.assertEqual(trend_card.range_key, "7d")
+        self.assertEqual(history.load_settings().get("trend_range"), "7d")
+        for tid in ("dark_glass", "clear_glass", "instrument"):
+            self.w.set_theme(tid)
+            _APP.processEvents()
+            pm = trend_card.grab()
+            self.assertFalse(pm.isNull())
 
     def test_stale_and_agy_uninstalled_states_render(self):
         now = datetime.now().timestamp()

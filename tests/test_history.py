@@ -110,6 +110,26 @@ class TestHistory(unittest.TestCase):
         self.assertEqual(raw[0], (now - 20, 45.0, 1790000200))
         self.assertEqual(raw[1], (now - 10, 48.0, 1790000200))
 
+    def test_load_multi_pool_trend_converts_to_remaining_and_downsamples(self):
+        now = datetime.now().timestamp()
+        for i in range(60):
+            history.append_sample(PoolSnapshot(
+                pool_id="gemini",
+                label="Gemini",
+                fetched_at=now - (60 - i) * 60,
+                weekly=RateWindow(10.0 + i * 0.5, 10080, 1790000100),
+            ))
+        history.append_sample(UsageSnapshot(
+            fetched_at=now - 30,
+            weekly=RateWindow(5.0, 10080, 1790000000),
+        ))
+        trend = history.load_multi_pool_trend(days=7.0, max_points=20)
+        self.assertLessEqual(len(trend["gemini"]), 20)
+        self.assertAlmostEqual(trend["gemini"][0][1], 90.0)
+        self.assertAlmostEqual(trend["gemini"][-1][1], 90.0 - 59 * 0.5)
+        self.assertAlmostEqual(trend["codex"][-1][1], 95.0)
+        self.assertEqual(trend["claude"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

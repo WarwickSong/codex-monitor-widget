@@ -90,6 +90,7 @@ class PoolView:
     shared_note: Optional[str]
     error: Optional[str]
     is_stale: bool
+    window_start_ts: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -244,10 +245,12 @@ class QuotaStore:
         wd_runway_days = None
         wd_remaining_days = None
         end_rem_pct = None
+        window_start_ts = None
         if w.resets_at:
             rem_sec = max(0.0, w.resets_at - now_ts)
             reset_days = rem_sec / 86400.0
             win_sec = max(1.0, w.window_minutes * 60.0)
+            window_start_ts = float(w.resets_at) - win_sec
             time_cursor = max(0.0, min(100.0, rem_sec / win_sec * 100.0))
             fc = forecast(
                 w.used_pct,
@@ -289,6 +292,7 @@ class QuotaStore:
             shared_note=SHARED_NOTES.get(pool_id),
             error=src.last_error if src.fail_count > 0 else None,
             is_stale=is_stale,
+            window_start_ts=window_start_ts,
         )
 
     def build_view_model(
@@ -370,3 +374,36 @@ def _build_advice(active: List[PoolView], focus: PoolView) -> Optional[str]:
         head = "按现在的速度撑不到重置"
         return f"{head} · 可多用 {alt.short_label}" if alt else head
     return None
+
+
+def build_trend_series(
+    vm: WidgetViewModel,
+    raw_trend: Dict[str, List[Tuple[float, float]]],
+    span_sec: float,
+    now: Optional[float] = None,
+) -> Dict[str, List[Tuple[float, float]]]:
+    """为三池重叠余量走势图拼装 [now - span_sec, now] 内的 (ts, remain_pct) 序列。
+
+    若某个池子的当前周窗口起点落在展示区间内且早于首次轮询样本，自动补上
+    (window_start_ts, 100.0) 真实开窗满额锚点，并追加当前实时余量点。
+    """
+    now_ts = time.time() if now is None else now
+    cut = now_ts - max(60.0, span_sec)
+    out: Dict[str, List[Tuple[float, float]]] = {}
+    for pv in vm.pools:
+        if pv.pool_id not in POOL_ORDER:
+            continue
+        pts = [(float(t), float(r)) for t, r in raw_trend.get(pv.pool_id, []) if cut <= t <= now_ts + 5.0]
+        w_start = pv.window_start_ts
+        if w_start is not None and cut <= w_start <= now_ts:
+            post_open = [pt for pt in pts if pt[0] >= w_start]
+            if not post_open or post_open[0][0] > w_start + 60.0:
+                pre_open = [pt for pt in pts if pt[0] < w_start]
+                pts = pre_open + [(w_start, 100.0)] + post_open
+        if pv.weekly_remain_pct is not None:
+            if not pts or now_ts > pts[-1][0] + 1.0:
+                pts.append((now_ts, float(pv.weekly_remain_pct)))
+            else:
+                pts[-1] = (pts[-1][0], float(pv.weekly_remain_pct))
+        out[pv.pool_id] = pts
+    return out

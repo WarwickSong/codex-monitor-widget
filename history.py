@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from config import DATA_DIR, HISTORY_FILE, SETTINGS_FILE
 
@@ -72,6 +72,66 @@ def load_raw_samples(days: float = 30.0, pool: str = "codex") -> List[Tuple[floa
         except (ValueError, KeyError, TypeError, OSError):
             continue
     out.sort()
+    return out
+
+
+def _downsample_trend(pts: List[Tuple[float, float]], max_points: int) -> List[Tuple[float, float]]:
+    """降采样到 <= max_points 个点，保留首尾、重置跳变（>=8%）与各时间桶极值。"""
+    if len(pts) <= max_points or max_points < 6:
+        return pts
+    keep = {0, len(pts) - 1}
+    for i in range(1, len(pts)):
+        if abs(pts[i][1] - pts[i - 1][1]) >= 8.0:
+            keep.add(i - 1)
+            keep.add(i)
+    bins = max(2, (max_points - len(keep)) // 2)
+    t0, t1 = pts[0][0], pts[-1][0]
+    span = max(1.0, t1 - t0)
+    bucket_pts: Dict[int, List[int]] = {}
+    for idx, (ts, _val) in enumerate(pts):
+        b = min(bins - 1, int((ts - t0) / span * bins))
+        bucket_pts.setdefault(b, []).append(idx)
+    for idxs in bucket_pts.values():
+        keep.add(min(idxs, key=lambda i: pts[i][1]))
+        keep.add(max(idxs, key=lambda i: pts[i][1]))
+    selected = sorted(keep)
+    if len(selected) > max_points:
+        step = (len(selected) - 1) / float(max_points - 1)
+        selected = sorted({0, len(pts) - 1} | {selected[int(round(k * step))] for k in range(max_points)})
+    return [pts[i] for i in selected[:max_points]]
+
+
+def load_multi_pool_trend(
+    days: float = 7.0,
+    pools: Sequence[str] = ("codex", "gemini", "claude"),
+    max_points: int = 120,
+) -> Dict[str, List[Tuple[float, float]]]:
+    """一次扫描读取各池近 N 天的 (epoch 秒, 剩余%) 轨迹，供底部三线重叠走势图使用。"""
+    out: Dict[str, List[Tuple[float, float]]] = {pid: [] for pid in pools}
+    if not HISTORY_FILE.exists():
+        return out
+    wanted = set(pools)
+    cutoff = (datetime.now() - timedelta(days=days)).timestamp()
+    try:
+        lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            row = json.loads(line)
+            pid = row.get("pool") or "codex"
+            if pid not in wanted:
+                continue
+            ts = float(row["ts"])
+            if ts < cutoff:
+                continue
+            remain = max(0.0, min(100.0, 100.0 - float(row["used"])))
+            out[pid].append((ts, remain))
+        except (ValueError, KeyError, TypeError):
+            continue
+    for pid in pools:
+        out[pid].sort()
+        out[pid] = _downsample_trend(out[pid], max_points=max_points)
     return out
 
 

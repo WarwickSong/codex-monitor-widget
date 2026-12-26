@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import ctypes
 import statistics
+import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -42,7 +43,7 @@ from PySide6.QtWidgets import (
 )
 
 from config import DEFAULT_THEME, EXPAND_MS, PANEL_W, POLL_INTERVAL_SEC, USAGE_PAGE
-from history import append_sample, load_samples, load_settings, save_settings
+from history import append_sample, load_multi_pool_trend, load_samples, load_settings, save_settings
 from pools import PoolSnapshot
 from themes import THEME_LABELS, THEME_ORDER, Theme, get_theme, pool_color
 from themes.base import parse_color
@@ -54,9 +55,10 @@ from themes.icons import (
     draw_model_icon,
     draw_warning_icon,
 )
+from themes.live_backdrop import SHARED_LIVE_BACKDROP
 from tokens import fmt_tok
 from usage import UsageSnapshot
-from viewmodel import PoolTelemetry, PoolView, QuotaStore, WidgetViewModel
+from viewmodel import PoolTelemetry, PoolView, QuotaStore, WidgetViewModel, build_trend_series
 
 APP_ICON = Path(__file__).resolve().parent / "assets" / "icon.ico"
 
@@ -240,6 +242,208 @@ class Sparkline(QWidget):
         p.setPen(Qt.NoPen)
         p.setBrush(self._line_color)
         p.drawEllipse(QPointF(r.right(), y_of(vals[-1])), 2.3, 2.3)
+
+
+class MultiPoolTrendWidget(QWidget):
+    """底部常驻三池余量重叠走势图（0%–100%），左键点击在 24小时 与 7天 间切换。"""
+
+    _LEGEND = (
+        ("codex", "Codex"),
+        ("gemini", "Gemini"),
+        ("claude", "Opus"),
+    )
+
+    def __init__(self, owner: "QuotaWidget") -> None:
+        super().__init__()
+        self._owner = owner
+        self.setFixedHeight(78)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击切换 24小时 / 7天 余量走势")
+        saved_range = load_settings().get("trend_range", "24h")
+        self.range_key: str = saved_range if saved_range in ("24h", "7d") else "24h"
+        self._hovered = False
+        self._series: Dict[str, List[Tuple[float, float]]] = {}
+        self._now_ts: float = time.time()
+        self._span_sec: float = self.span_seconds()
+
+    def span_seconds(self) -> float:
+        return 86400.0 if self.range_key == "24h" else 7.0 * 86400.0
+
+    def history_days(self) -> float:
+        return 1.08 if self.range_key == "24h" else 7.08
+
+    def toggle_range(self) -> None:
+        self.range_key = "7d" if self.range_key == "24h" else "24h"
+        settings = load_settings()
+        settings["trend_range"] = self.range_key
+        save_settings(settings)
+        self._owner.refresh_trend_only()
+
+    def update_trend(
+        self,
+        vm: WidgetViewModel,
+        raw_trend: Dict[str, List[Tuple[float, float]]],
+        now: Optional[float] = None,
+    ) -> None:
+        self._now_ts = time.time() if now is None else now
+        self._span_sec = self.span_seconds()
+        self._series = build_trend_series(vm, raw_trend, span_sec=self._span_sec, now=self._now_ts)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.toggle_range()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    @staticmethod
+    def _line_style(theme: Theme, pool_id: str) -> Tuple[QColor, Qt.PenStyle, float]:
+        if theme.is_instrument:
+            if pool_id == "codex":
+                return QColor("#161616"), Qt.SolidLine, 1.65
+            if pool_id == "gemini":
+                return QColor("#3D5A80"), Qt.DashLine, 1.55
+            return QColor("#FF4F00"), Qt.SolidLine, 1.6
+        return parse_color(pool_color(pool_id)), Qt.SolidLine, 1.6
+
+    def paintEvent(self, event) -> None:
+        th = self._owner.theme
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        card_rect = QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
+
+        # 卡片底座
+        card_path = QPainterPath()
+        card_path.addRoundedRect(card_rect, th.row_radius, th.row_radius)
+        if th.is_instrument:
+            p.fillPath(card_path, QColor("#DDD9D0" if self._hovered else "#E4E1D9"))
+            p.setPen(QPen(QColor("#CFCBC2"), 1.0))
+            p.drawPath(card_path)
+        else:
+            alpha = (28 if self._hovered else 18) if th.is_clear_glass else (22 if self._hovered else 12)
+            p.fillPath(card_path, QColor(255, 255, 255, alpha))
+            p.setPen(QPen(QColor(255, 255, 255, 26), 0.75))
+            p.drawPath(card_path)
+
+        main_c = parse_color(th.text_main)
+        sub_c = parse_color(th.text_sub)
+        faint_c = parse_color(th.text_faint)
+
+        # 顶栏：标题 + 三池图例 + 右侧区间切换
+        pad_x = 9.0 if th.is_instrument else 11.0
+        title = "TREND" if th.is_instrument else "余量走势"
+        p.setFont(_make_font(th, 10, bold=th.is_instrument))
+        p.setPen(sub_c)
+        title_w = float(_text_w(th, title, 10, bold=th.is_instrument))
+        p.drawText(QRectF(pad_x, 5.0, title_w + 4.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, title)
+
+        badge_txt = (
+            ("24H ▾" if self.range_key == "24h" else "7D ▾")
+            if th.is_instrument
+            else ("24小时 ▾" if self.range_key == "24h" else "7天 ▾")
+        )
+        p.setFont(_make_font(th, 10, bold=self._hovered))
+        badge_w = float(_text_w(th, badge_txt, 10, bold=self._hovered))
+        p.setPen(main_c if self._hovered else sub_c)
+        p.drawText(
+            QRectF(w - pad_x - badge_w - 4.0, 5.0, badge_w + 4.0, 16.0),
+            Qt.AlignVCenter | Qt.AlignRight,
+            badge_txt,
+        )
+
+        # 中间三池图例
+        lx = pad_x + title_w + 10.0
+        max_lx = w - pad_x - badge_w - 8.0
+        p.setFont(_make_font(th, 10))
+        for pid, lbl in self._LEGEND:
+            col, pen_style, _lw = self._line_style(th, pid)
+            lbl_w = float(_text_w(th, lbl, 10))
+            if lx + 11.0 + lbl_w > max_lx:
+                break
+            sw_pen = QPen(col, 1.7, pen_style)
+            sw_pen.setCapStyle(Qt.RoundCap)
+            p.setPen(sw_pen)
+            p.drawLine(QPointF(lx, 13.0), QPointF(lx + 8.5, 13.0))
+            p.setPen(sub_c)
+            p.drawText(QRectF(lx + 11.0, 5.0, lbl_w + 3.0, 16.0), Qt.AlignVCenter | Qt.AlignLeft, lbl)
+            lx += 11.0 + lbl_w + 7.5
+
+        # 绘图区（0%..100%）
+        r = QRectF(pad_x + 22.0, 26.0, max(12.0, w - 2.0 * pad_x - 24.0), 42.0)
+        p.setFont(_make_font(th, 9))
+        grid_base = parse_color(th.divider_color)
+        for pct, style in ((100.0, Qt.SolidLine), (50.0, Qt.DotLine), (0.0, Qt.SolidLine)):
+            yy = r.bottom() - (pct / 100.0) * r.height()
+            gc = QColor(grid_base)
+            gc.setAlpha(110 if th.is_instrument else 34)
+            p.setPen(QPen(gc, 1.0, style))
+            p.drawLine(QPointF(r.left(), yy), QPointF(r.right(), yy))
+            p.setPen(faint_c)
+            p.drawText(
+                QRectF(pad_x - 1.0, yy - 6.0, 20.0, 12.0),
+                Qt.AlignVCenter | Qt.AlignRight,
+                f"{int(pct)}",
+            )
+
+        t0 = self._now_ts - max(60.0, self._span_sec)
+        span = max(60.0, self._span_sec)
+
+        def x_of(ts: float) -> float:
+            frac = max(0.0, min(1.0, (ts - t0) / span))
+            return r.left() + frac * r.width()
+
+        def y_of(val: float) -> float:
+            clamped = max(0.0, min(100.0, val))
+            return r.bottom() - (clamped / 100.0) * r.height()
+
+        for pid, _lbl in self._LEGEND:
+            pts = self._series.get(pid) or []
+            if not pts:
+                continue
+            col, pen_style, lw = self._line_style(th, pid)
+            if len(pts) == 1:
+                px = x_of(pts[0][0])
+                py = y_of(pts[0][1])
+                lead_col = QColor(col)
+                lead_col.setAlpha(120)
+                p.setPen(QPen(lead_col, 1.2, Qt.DotLine))
+                p.drawLine(QPointF(max(r.left(), px - 12.0), py), QPointF(px, py))
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawEllipse(QPointF(px, py), 2.3, 2.3)
+                continue
+
+            path = QPainterPath()
+            for idx, (ts, val) in enumerate(pts):
+                pt = QPointF(x_of(ts), y_of(val))
+                if idx == 0:
+                    path.moveTo(pt)
+                else:
+                    path.lineTo(pt)
+            pen = QPen(col, lw, pen_style)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+
+            last_pt = QPointF(x_of(pts[-1][0]), y_of(pts[-1][1]))
+            p.setPen(Qt.NoPen)
+            p.setBrush(col)
+            p.drawEllipse(last_pt, 2.2, 2.2)
 
 
 class ScaleCanvas(QWidget):
@@ -757,6 +961,12 @@ class PanelPopup(QWidget):
         self._rows_container.setGraphicsEffect(self._rows_opacity)
         self._outer.addWidget(self._rows_container)
 
+        self.trend_card = MultiPoolTrendWidget(owner)
+        self._trend_opacity = QGraphicsOpacityEffect(self.trend_card)
+        self._trend_opacity.setOpacity(1.0)
+        self.trend_card.setGraphicsEffect(self._trend_opacity)
+        self._outer.addWidget(self.trend_card)
+
         self._footer = QWidget()
         fl = QHBoxLayout(self._footer)
         fl.setContentsMargins(6, 4, 6, 0)
@@ -783,9 +993,33 @@ class PanelPopup(QWidget):
         self.setFixedWidth(PANEL_W + 2 * pad)
         self.update()
 
-    def sync_view_model(self, vm: WidgetViewModel, theme: Theme, open_pool_id: Optional[str]) -> None:
+    def _refit_height(self) -> None:
+        for rw in self._row_widgets.values():
+            lay = rw.layout()
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
+            rw.updateGeometry()
+        self._rows_lay.invalidate()
+        self._rows_lay.activate()
+        self._rows_container.updateGeometry()
+        self._outer.invalidate()
+        self._outer.activate()
+        target_h = self._outer.sizeHint().height()
+        if target_h > 0:
+            self.resize(self.width(), target_h)
+
+    def sync_view_model(
+        self,
+        vm: WidgetViewModel,
+        theme: Theme,
+        open_pool_id: Optional[str],
+        raw_trend: Optional[Dict[str, List[Tuple[float, float]]]] = None,
+    ) -> None:
         self.apply_theme(theme)
-        self._rows_opacity.setOpacity(0.55 if vm.is_stale else 1.0)
+        content_alpha = 0.55 if vm.is_stale else 1.0
+        self._rows_opacity.setOpacity(content_alpha)
+        self._trend_opacity.setOpacity(content_alpha)
 
         seen_ids = set()
         for pv in vm.pools:
@@ -818,9 +1052,28 @@ class PanelPopup(QWidget):
             self._foot_left.setText("正在获取额度…")
             self._foot_left.setStyleSheet(f"color: {theme.text_faint};")
 
+        if raw_trend is not None:
+            self.trend_card.update_trend(vm, raw_trend)
+
         self._header.update()
         self.update()
-        self.adjustSize()
+        self._refit_height()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._owner._sync_live_backdrop(refresh=True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._owner._sync_live_backdrop(refresh=False)
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._owner._sync_live_backdrop(refresh=True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._owner._sync_live_backdrop(refresh=True)
 
     def shell_rect(self) -> QRectF:
         pad = float(self._owner.theme.shadow_pad)
@@ -996,13 +1249,15 @@ class QuotaWidget(QWidget):
     agy_failed = Signal(str, float)
     telemetry_updated = Signal(str, object)
 
-    def __init__(self, enable_tray: bool = True) -> None:
+    def __init__(self, enable_tray: bool = True, enable_live_backdrop: Optional[bool] = None) -> None:
         super().__init__()
         settings = load_settings()
         self._pinned = bool(settings.get("pinned", True))
         self.theme: Theme = get_theme(settings.get("theme", DEFAULT_THEME))
+        self._use_live_backdrop = enable_tray if enable_live_backdrop is None else bool(enable_live_backdrop)
         self.store = QuotaStore()
         self.view_model: WidgetViewModel = self.store.build_view_model()
+        self._raw_trend: Dict[str, List[Tuple[float, float]]] = {}
         self.open_pool_id: Optional[str] = None
         self._expanded = False
         self._menu_open = False
@@ -1022,6 +1277,9 @@ class QuotaWidget(QWidget):
         self._collapse_timer.timeout.connect(self._try_collapse)
 
         self._build_ui()
+        if self._use_live_backdrop:
+            SHARED_LIVE_BACKDROP.register(self)
+            SHARED_LIVE_BACKDROP.register(self.popup)
         if enable_tray:
             self._build_tray()
         else:
@@ -1038,7 +1296,27 @@ class QuotaWidget(QWidget):
         self.telemetry_updated.connect(self._on_telemetry)
 
         self._restore_pos()
+        self._reload_raw_trend()
         self._apply_state()
+
+    def _sync_live_backdrop(self, refresh: bool = False) -> None:
+        if not getattr(self, "_use_live_backdrop", False):
+            return
+        want = self.theme.is_clear_glass and self.isVisible()
+        SHARED_LIVE_BACKDROP.set_enabled(want)
+        SHARED_LIVE_BACKDROP.sync_widget_state(self)
+        if hasattr(self, "popup"):
+            SHARED_LIVE_BACKDROP.sync_widget_state(self.popup)
+        if want and refresh:
+            SHARED_LIVE_BACKDROP.request_refresh()
+
+    def _reload_raw_trend(self) -> None:
+        days = self.popup.trend_card.history_days() if hasattr(self, "popup") else 1.08
+        self._raw_trend = load_multi_pool_trend(days=days)
+
+    def refresh_trend_only(self) -> None:
+        self._reload_raw_trend()
+        self.popup.trend_card.update_trend(self.view_model, self._raw_trend)
 
     @property
     def theme_id(self) -> str:
@@ -1174,6 +1452,7 @@ class QuotaWidget(QWidget):
             self._expanded = False
             self.popup.hide()
             self.hide()
+        self._sync_live_backdrop(refresh=visible)
 
     def _refresh(self) -> None:
         if self.refresh_callback:
@@ -1193,7 +1472,7 @@ class QuotaWidget(QWidget):
 
     def toggle_row(self, pool_id: str) -> None:
         self.open_pool_id = None if self.open_pool_id == pool_id else pool_id
-        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
         if self._expanded:
             self._place_popup()
 
@@ -1218,10 +1497,30 @@ class QuotaWidget(QWidget):
                 g = screen.availableGeometry()
                 self.move(self._clamp_pos(QPoint(g.right() - self.width() - 4, g.bottom() - 84)))
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_live_backdrop(refresh=True)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._sync_live_backdrop(refresh=False)
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._sync_live_backdrop(refresh=True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_live_backdrop(refresh=True)
+
     def closeEvent(self, event) -> None:
         settings = load_settings()
         settings["pos"] = [self.x(), self.y()]
         save_settings(settings)
+        if self._use_live_backdrop:
+            SHARED_LIVE_BACKDROP.unregister(self.popup)
+            SHARED_LIVE_BACKDROP.unregister(self)
+            SHARED_LIVE_BACKDROP.shutdown()
         self.popup.close()
         super().closeEvent(event)
 
@@ -1263,13 +1562,14 @@ class QuotaWidget(QWidget):
     def _expand(self) -> None:
         self._collapse_timer.stop()
         self._expanded = True
-        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
         self._place_popup()
         if self.popup.isHidden():
             self.popup.setWindowOpacity(0.0)
             self.popup.show()
-            self.popup.adjustSize()
+            self.popup._refit_height()
             self._place_popup()
+        self._sync_live_backdrop(refresh=True)
         self._fade_popup(1.0)
         self.raise_()
         self.popup.raise_()
@@ -1291,9 +1591,10 @@ class QuotaWidget(QWidget):
     def _on_popup_faded(self) -> None:
         if not self._expanded:
             self.popup.hide()
+            self._sync_live_backdrop(refresh=False)
 
     def _place_popup(self) -> None:
-        self.popup.adjustSize()
+        self.popup._refit_height()
         pad = self.theme.shadow_pad
         pw_vis = self.popup.width() - 2 * pad
         ph_vis = self.popup.height() - 2 * pad
@@ -1389,6 +1690,7 @@ class QuotaWidget(QWidget):
     def _on_codex(self, snap: UsageSnapshot) -> None:
         if snap.weekly is not None:
             append_sample(snap, pool="codex")
+            self._reload_raw_trend()
             self.store.record_codex_success(snap)
         else:
             self.store.record_codex_error(snap.error or "Codex 拉取失败", snap.fetched_at)
@@ -1397,6 +1699,7 @@ class QuotaWidget(QWidget):
     def _on_agy(self, pools: Dict[str, PoolSnapshot]) -> None:
         for psnap in pools.values():
             append_sample(psnap)
+        self._reload_raw_trend()
         self.store.record_agy_success(pools)
         self._apply_state()
 
@@ -1415,6 +1718,7 @@ class QuotaWidget(QWidget):
         self._resize_pill(anchor_right=True)
         self.content.update()
         self.update()
-        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id)
+        self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
         if self._expanded:
             self._place_popup()
+        self._sync_live_backdrop(refresh=False)
