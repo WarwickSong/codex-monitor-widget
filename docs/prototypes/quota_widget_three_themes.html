@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    .f-a { font-family: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", -apple-system, "SF Pro Display", "Microsoft YaHei UI", sans-serif; font-variant-numeric: tabular-nums; }
+    .f-mono { font-family: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, "Microsoft YaHei UI", monospace; font-variant-numeric: tabular-nums; }
+    .stage { position: relative; overflow: hidden; transition: background 400ms ease; }
+    .decor { position: absolute; pointer-events: none; transition: background-color 400ms ease, border-color 400ms ease; }
+
+    /* —— 透明玻璃 —— */
+    .glass {
+      position: relative;
+      background: linear-gradient(180deg, rgba(255,255,255,.17) 0%, rgba(255,255,255,.05) 100%), rgba(14,14,24,.20);
+      -webkit-backdrop-filter: blur(18px) saturate(175%) brightness(.92);
+      backdrop-filter: blur(18px) saturate(175%) brightness(.92);
+      box-shadow: inset 0 1px 1px rgba(255,255,255,.5), inset 0 -1px 1px rgba(255,255,255,.12), inset 0 0 14px rgba(255,255,255,.06), 0 14px 34px -10px rgba(0,0,0,.45);
+    }
+    .glass::before {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
+      background: linear-gradient(135deg, rgba(255,255,255,.75), rgba(255,255,255,.08) 34%, rgba(255,255,255,.03) 66%, rgba(255,255,255,.42));
+      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      -webkit-mask-composite: xor; mask-composite: exclude;
+    }
+    .glass::after {
+      content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+      background: radial-gradient(120% 55% at 18% 0%, rgba(255,255,255,.20), rgba(255,255,255,0) 55%);
+    }
+    /* —— 深色玻璃 —— */
+    .glass.dark {
+      background: linear-gradient(180deg, rgba(255,255,255,.07) 0%, rgba(255,255,255,.02) 100%), rgba(14,14,20,.66);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      backdrop-filter: blur(24px) saturate(160%);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.16), inset 0 -1px 0 rgba(255,255,255,.04), 0 16px 38px -10px rgba(0,0,0,.6);
+    }
+    .glass.dark::before { background: linear-gradient(135deg, rgba(255,255,255,.38), rgba(255,255,255,.05) 34%, rgba(255,255,255,.02) 66%, rgba(255,255,255,.18)); }
+    .glass.dark::after { background: radial-gradient(120% 55% at 18% 0%, rgba(255,255,255,.08), rgba(255,255,255,0) 55%); }
+    .glass > * { position: relative; z-index: 1; }
+    .gtext { text-shadow: 0 1px 2px rgba(0,0,0,.30); }
+
+    [data-p="stroke-dasharray"] { transition: stroke-dasharray 760ms cubic-bezier(.34, 1.35, .64, 1); }
+    .pop { transition: transform 420ms cubic-bezier(.34, 1.56, .64, 1); }
+    .pop:hover { transform: scale(1.03); }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px) scale(.985); } to { opacity: 1; transform: none; } }
+    .swap { animation: fadeIn 280ms cubic-bezier(.2, .9, .3, 1); }
+    @keyframes menuIn { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
+    .menu-in { animation: menuIn 160ms cubic-bezier(.2, .9, .3, 1); transform-origin: top left; }
+    .seg button { transition: background-color 120ms ease, color 120ms ease; }
+    .chev { transition: transform 260ms cubic-bezier(.34, 1.4, .64, 1); }
+  </style>
+</head>
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="py-1 min-w-0">
+    <!-- 控制条 -->
+    <div class="flex flex-wrap items-center gap-2 pb-2.5 mb-3 border-b border-[var(--card-border)]">
+      <div id="themeSeg" class="seg inline-flex p-0.5 rounded-lg border border-[var(--card-border)] bg-[var(--card)]">
+        <button data-t="clear" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">透明玻璃</button>
+        <button data-t="dark" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">深色玻璃</button>
+        <button data-t="inst" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">精密仪器</button>
+      </div>
+      <div id="scenSeg" class="seg inline-flex p-0.5 rounded-lg border border-[var(--card-border)] bg-[var(--card)] overflow-x-auto max-w-full">
+        <button data-s="calm" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">平稳</button>
+        <button data-s="burst" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">Opus 5h 快用完</button>
+        <button data-s="tight" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">周额度偏紧</button>
+        <button data-s="stale" class="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer">数据出错</button>
+      </div>
+      <div class="inline-flex items-center gap-1.5 ml-auto text-xs text-[var(--muted-foreground)]">
+        壁纸 <span id="wallSeg" class="inline-flex items-center gap-1.5"></span>
+      </div>
+    </div>
+
+    <!-- 模拟桌面 -->
+    <div id="stage" class="stage rounded-2xl p-4 sm:p-5">
+      <div id="d1" class="decor rounded-full" style="width:150px;height:150px;right:7%;top:9%;"></div>
+      <div id="d2" class="decor rounded-full" style="width:96px;height:96px;right:33%;bottom:7%;"></div>
+      <div id="d3" class="decor rounded-[22px]" style="width:74px;height:74px;left:7%;top:15%;transform:rotate(18deg);"></div>
+      <div id="d4" class="decor rounded-full" style="width:170px;height:170px;left:9%;bottom:-60px;border:2px solid;background:transparent;"></div>
+
+      <div class="relative z-10 flex flex-col sm:flex-row gap-5 sm:gap-6">
+        <div class="sm:w-[236px] shrink-0 flex flex-col gap-3">
+          <div class="text-[12px] font-medium" style="color:rgba(255,255,255,.78);text-shadow:0 1px 2px rgba(0,0,0,.4)">小窗 · 常驻桌角</div>
+          <div id="pill"></div>
+          <div class="text-[12px] leading-relaxed mt-1 rounded-xl px-3 py-2" style="color:rgba(255,255,255,.9);background:rgba(0,0,0,.34)">
+            在小窗或面板上<b>点右键</b>，可以切换三种风格。点面板里的任一行，展开这个池子的详情。
+          </div>
+        </div>
+        <div class="flex-1 min-w-0 flex flex-col gap-3 sm:items-end">
+          <div class="text-[12px] font-medium w-full sm:max-w-[320px]" style="color:rgba(255,255,255,.78);text-shadow:0 1px 2px rgba(0,0,0,.4)">展开 · 鼠标悬停</div>
+          <div id="panel" class="max-w-full overflow-x-auto"></div>
+        </div>
+      </div>
+      <div id="menu" class="absolute z-50 hidden"></div>
+    </div>
+  </div>
+
+  <script>
+    const ORDER = ["codex", "gemini", "opus"];
+    const NAME = { codex: "Codex", gemini: "Gemini", opus: "Claude Opus" };
+    const SHORT = { codex: "Codex", gemini: "Gemini", opus: "Opus" };
+    const UP = { codex: "CODEX", gemini: "GEMINI", opus: "OPUS" };
+    const COL = { codex: "#34D961", gemini: "#4AA8FF", opus: "#F28C64" };
+
+    // 示例数据。med = 近若干个 1% 的中位数（万 token），用于估算剩余等价 token
+    const BASE = {
+      codex:  { med: 31, last: 33, tps: 102, model: "GPT-5.5",  cache: 81, inTok: "4200万", outTok: "180万", spark: [28,31,35,32,30,29,33,36,31,30,34,32,31,33] },
+      gemini: { med: 48, last: 46, tps: 270, model: "Helium",   cache: 88, inTok: "6100万", outTok: "260万", spark: [44,47,51,46,49,52,48,45,50,47,53,48,49,46] },
+      opus:   { med: 14, last: 15, tps: 64,  model: "Opus 5.5", cache: 76, inTok: "1500万", outTok: "62万",  spark: [16,15,13,14,15,12,14,16,13,15,14,13,14,15] }
+    };
+    // w 本周剩余% · h 5 小时窗口剩余% · rw 距周重置天数 · rh 5 小时窗口恢复时间
+    const CALM = {
+      codex:  { w: 62, h: 88, rw: 3.5, rh: "2 小时" },
+      gemini: { w: 80, h: 94, rw: 4.6, rh: "3 小时" },
+      opus:   { w: 58, h: 76, rw: 3.4, rh: "1 小时" }
+    };
+    const Q = {
+      calm: CALM,
+      burst: {
+        codex:  { w: 60, h: 82, rw: 3.4, rh: "2 小时" },
+        gemini: { w: 78, h: 90, rw: 4.5, rh: "3 小时" },
+        opus:   { w: 46, h: 8,  rw: 3.3, rh: "38 分钟" }
+      },
+      tight: {
+        codex:  { w: 18, h: 85, rw: 3.3, rh: "2 小时" },
+        gemini: { w: 52, h: 72, rw: 3.5, rh: "2 小时" },
+        opus:   { w: 14, h: 34, rw: 3.3, rh: "1 小时" }
+      },
+      stale: CALM
+    };
+    const STALE = { stale: { mins: 14, msg: "agy usage 读取失败：未登录" } };
+
+    const WALL = {
+      dusk:   { swatch: "linear-gradient(135deg,#ff8a5c,#b05cff)",
+        bg: "radial-gradient(circle at 18% 28%, #ff8a5c 0, rgba(255,138,92,0) 34%), radial-gradient(circle at 78% 18%, #a855f7 0, rgba(168,85,247,0) 40%), radial-gradient(circle at 62% 86%, #ff4f8b 0, rgba(255,79,139,0) 42%), radial-gradient(circle at 96% 66%, #ffc35c 0, rgba(255,195,92,0) 30%), linear-gradient(160deg, #2a1840, #130a20)",
+        d: ["#ffb35c", "#ff5d8f", "#7c4dff", "rgba(255,255,255,.35)"] },
+      forest: { swatch: "linear-gradient(135deg,#3ccf91,#1f6f8a)",
+        bg: "radial-gradient(circle at 20% 30%, #3ccf91 0, rgba(60,207,145,0) 36%), radial-gradient(circle at 80% 16%, #c8e66b 0, rgba(200,230,107,0) 32%), radial-gradient(circle at 64% 86%, #1f8a9a 0, rgba(31,138,154,0) 42%), linear-gradient(160deg, #0f2a22, #08140f)",
+        d: ["#d7f06e", "#2bb3a6", "#3ccf91", "rgba(255,255,255,.32)"] },
+      ocean:  { swatch: "linear-gradient(135deg,#22d3ee,#6366f1)",
+        bg: "radial-gradient(circle at 18% 26%, #22d3ee 0, rgba(34,211,238,0) 34%), radial-gradient(circle at 80% 18%, #6366f1 0, rgba(99,102,241,0) 40%), radial-gradient(circle at 60% 88%, #3b82f6 0, rgba(59,130,246,0) 44%), linear-gradient(160deg, #0d1735, #070b1a)",
+        d: ["#7dd3fc", "#818cf8", "#22d3ee", "rgba(255,255,255,.32)"] }
+    };
+
+    let theme = "dark", scen = "calm", wall = "dusk", openRow = null;
+
+    /* ---------- 数据推导 ---------- */
+    function pool(k) {
+      const p = { k, ...BASE[k], ...Q[scen][k] };
+      const elapsed = Math.max(0.3, 7 - p.rw);
+      const rate = (100 - p.w) / elapsed;               // 每天消耗 %
+      p.runway = rate > 0 ? p.w / rate : 99;             // 按现在速度还能用几天
+      p.rem = p.w * p.med;                               // 剩余等价 token（万）
+      // 原型占位：只在工作日用的续航。真实实现改用 forecast.py 按各池历史快照计算（周末用量不同才有区分度）
+      p.wdRunway = p.runway * 5 / 7;                     // 还能撑几个工作日（假设过去 7 天均匀使用）
+      p.wdLeft = p.rw * 5 / 7;                           // 距重置还剩几个工作日（近似）
+      p.t = p.rw / 7 * 100;                              // 匀速使用时应剩的位置
+      p.s = p.h < 20 ? "burst" : p.runway < p.rw ? "fast" : "ok";
+      return p;
+    }
+    const pools = () => Object.fromEntries(ORDER.map(k => [k, pool(k)]));
+    function pickFocus(P) {
+      const arr = ORDER.map(k => P[k]);
+      return arr.find(p => p.s === "burst")
+        || arr.filter(p => p.s === "fast").sort((a, b) => (a.runway - a.rw) - (b.runway - b.rw))[0]
+        || arr.slice().sort((a, b) => a.w - b.w)[0];
+    }
+    function alt(P, ex) {
+      return ORDER.filter(k => k !== ex && P[k].s === "ok").sort((a, b) => (P[b].runway - P[b].rw) - (P[a].runway - P[a].rw))[0];
+    }
+    function advice(P, f) {
+      const a = alt(P, f.k);
+      if (f.s === "burst") return `${f.rh}后恢复${a ? ` · 可先用 ${SHORT[a]}` : ""}`;
+      if (f.s === "fast") return `按现在的速度撑不到重置${a ? ` · 可多用 ${SHORT[a]}` : ""}`;
+      return null;
+    }
+    const fmtTok = v => v >= 10000 ? (v / 10000).toFixed(2) + "亿" : Math.round(v) + "万";
+    const fmtD = x => x >= 99 ? "∞" : x.toFixed(1);
+    const pad2 = n => String(n).padStart(2, "0");
+    const staleInfo = () => STALE[scen] ? STALE[scen].stale : null;
+
+    /* ---------- 模型图标 ---------- */
+    let gid = 0;
+    function icon(k, s, mono) {
+      if (k === "codex") {
+        const c = mono || COL.codex;
+        return `<svg width="${s}" height="${s}" viewBox="0 0 16 16" fill="none" class="shrink-0" aria-hidden="true">
+          <rect x="1.2" y="2.2" width="13.6" height="11.6" rx="3.2" stroke="${c}" stroke-width="1.4"/>
+          <path d="M4.6 6.2L6.9 8.1L4.6 10" stroke="${c}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8.5 10H11.4" stroke="${c}" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+      }
+      if (k === "gemini") {
+        const id = "gg" + (gid++);
+        const fill = mono || `url(#${id})`;
+        const defs = mono ? "" : `<defs><linearGradient id="${id}" x1="2" y1="14" x2="14" y2="2" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#4E8DF5"/><stop offset=".55" stop-color="#9B72F2"/><stop offset="1" stop-color="#E07FA0"/></linearGradient></defs>`;
+        return `<svg width="${s}" height="${s}" viewBox="0 0 16 16" class="shrink-0" aria-hidden="true">${defs}
+          <path d="M8 .8 Q8.9 7.1 15.2 8 Q8.9 8.9 8 15.2 Q7.1 8.9 .8 8 Q7.1 7.1 8 .8Z" fill="${fill}"/></svg>`;
+      }
+      const c = mono || "#E07A55";
+      const L = [7.1, 6.0, 6.8, 5.6, 7.2, 6.2, 6.6, 5.8, 7.0, 6.1, 6.9, 5.7];
+      let d = "";
+      for (let i = 0; i < 12; i++) {
+        const th = (i * 30 + 8) * Math.PI / 180, w = 0.95;
+        const tx = 8 + L[i] * Math.cos(th), ty = 8 + L[i] * Math.sin(th);
+        const bx = -Math.sin(th) * w, by = Math.cos(th) * w;
+        d += `M${(8 + bx).toFixed(2)},${(8 + by).toFixed(2)}L${tx.toFixed(2)},${ty.toFixed(2)}L${(8 - bx).toFixed(2)},${(8 - by).toFixed(2)}Z`;
+      }
+      return `<svg width="${s}" height="${s}" viewBox="0 0 16 16" class="shrink-0" aria-hidden="true">
+        <path d="${d}" fill="${c}" stroke="${c}" stroke-width=".5" stroke-linejoin="round"/></svg>`;
+    }
+    function warnIcon(c, s = 14) {
+      return `<svg width="${s}" height="${s}" viewBox="0 0 16 16" fill="none" class="shrink-0" aria-hidden="true">
+        <path d="M8 2L14.5 13.5H1.5L8 2Z" stroke="${c}" stroke-width="1.5" stroke-linejoin="round"/>
+        <path d="M8 6.4V9.4" stroke="${c}" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="11.5" r=".9" fill="${c}"/></svg>`;
+    }
+    function chev(open, c) {
+      return `<svg width="12" height="12" viewBox="0 0 12 12" class="chev shrink-0" style="transform:rotate(${open ? 180 : 0}deg)" aria-hidden="true">
+        <path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="${c}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    }
+    function spark(vals, med, color, W, H, medColor) {
+      const pad = 2, min = Math.min(...vals), max = Math.max(...vals), span = Math.max(1, max - min);
+      const pts = vals.map((v, i) => [pad + i / (vals.length - 1) * (W - pad * 2), H - pad - (v - min) / span * (H - pad * 2)]);
+      const line = pts.map((p, i) => (i ? "L" : "M") + p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+      const my = H - pad - (med - min) / span * (H - pad * 2);
+      const last = pts[pts.length - 1];
+      return `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="block max-w-full" aria-hidden="true">
+        <line x1="${pad}" y1="${my.toFixed(1)}" x2="${W - pad}" y2="${my.toFixed(1)}" stroke="${medColor}" stroke-width="1" stroke-dasharray="3 3"/>
+        <path d="${line}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="2.4" fill="${color}"/></svg>`;
+    }
+
+    /* ================= 玻璃（透明 / 深色） ================= */
+    function rings(P, scope, size, sw, gap, dimAll) {
+      let r = (size - sw) / 2, out = "";
+      const c = size / 2;
+      ORDER.forEach(k => {
+        const p = P[k], C = 2 * Math.PI * r;
+        const dim = dimAll || p.s === "burst";
+        const dash = `${(C * p.w / 100).toFixed(2)} ${C.toFixed(2)}`;
+        out += `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="#fff" stroke-opacity=".15" stroke-width="${sw}"/>
+          <circle data-k="${theme}-${scope}-${k}" data-p="stroke-dasharray" data-v="${dash}" stroke-dasharray="${dash}"
+            cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${COL[k]}" stroke-opacity="${dim ? 0.35 : 1}" stroke-width="${sw}"
+            stroke-linecap="round" transform="rotate(-90 ${c} ${c})"/>`;
+        r -= sw + gap;
+      });
+      return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" class="shrink-0">${out}</svg>`;
+    }
+
+    function renderGlass(P, dark) {
+      const RED = "#FF6B61", AMB = "#FFC24A", SUB = "rgba(255,255,255,.72)", FAINT = "rgba(255,255,255,.5)";
+      const st = staleInfo(), f = pickFocus(P), cls = `glass${dark ? " dark" : ""}`;
+
+      let pin;
+      if (st) pin = `${warnIcon(AMB)}<span class="text-[13px] font-semibold whitespace-nowrap" style="color:${AMB}">数据 ${st.mins} 分钟未更新</span>`;
+      else if (f.s === "burst") pin = `${icon(f.k, 14)}<span class="text-[13px] font-semibold" style="color:${RED}">5h ${f.h}%</span><span class="text-[12px] whitespace-nowrap" style="color:${SUB}">${f.rh}后恢复</span>`;
+      else if (f.s === "fast") pin = `${icon(f.k, 14)}<span class="text-[13px] font-semibold" style="color:${RED}">${f.w}%</span><span class="text-[12px] whitespace-nowrap" style="color:${SUB}">撑不到重置</span>`;
+      else pin = `${icon(f.k, 14)}<span class="text-[13px] font-semibold">${f.w}%</span><span class="text-[12px] whitespace-nowrap" style="color:${SUB}">${fmtD(f.rw)} 天后重置</span>`;
+      const pill = `<div data-ctx class="${cls} pop f-a gtext inline-flex items-center gap-2 h-[34px] pl-[6px] pr-4 rounded-full cursor-default" style="color:#fff">
+          ${rings(P, "pill", 22, 2.4, 1, !!st)}${pin}</div>`;
+
+      let label, big, bigCol = "#fff", line, adv = null;
+      if (st) { label = `${warnIcon(AMB, 13)}<span>额度数据未更新</span>`; big = `${st.mins} 分钟`; bigCol = AMB; line = st.msg; adv = "下面显示的是上次成功读取的数据"; }
+      else if (f.s === "burst") { label = `${icon(f.k, 13)}<span>${NAME[f.k]} · 5 小时额度</span>`; big = `${f.h}%`; bigCol = RED; line = advice(P, f); }
+      else if (f.s === "fast") { label = `${icon(f.k, 13)}<span>${NAME[f.k]} · 本周剩余</span>`; big = `${f.w}%`; bigCol = RED; line = `可撑 ${fmtD(f.runway)} 天 · ${fmtD(f.rw)} 天后重置`; adv = advice(P, f); }
+      else { label = `${icon(f.k, 13)}<span>本周最紧：${NAME[f.k]}</span>`; big = `${f.w}%`; line = `可撑 ${fmtD(f.runway)} 天 · ${fmtD(f.rw)} 天后重置`; }
+
+      const rows = ORDER.map(k => {
+        const p = P[k], open = openRow === k, alert = !st && p.s !== "ok";
+        const tint = alert ? (dark ? "background:rgba(255,72,60,.17);box-shadow:inset 0 0 0 .5px rgba(255,140,130,.42)"
+                                   : "background:rgba(255,72,60,.24);box-shadow:inset 0 0 0 .5px rgba(255,150,140,.55)") : "";
+        const short = p.runway < p.rw;
+        const line3 = p.s === "burst"
+          ? `<span style="color:${RED}">5h ${p.h}% · ${p.rh}后恢复</span>`
+          : `<span>5h ${p.h}%</span><span style="color:${FAINT}"> · </span><span>${p.model} ${p.tps} tok/s</span>`;
+        const detail = !open ? "" : `<div class="mt-2.5 pt-2.5 space-y-2" style="border-top:1px solid rgba(255,255,255,.12)">
+            <div class="flex justify-between text-[12px]"><span style="color:${SUB}">1% ≈ 多少 token</span><span>中位 ${p.med}万 · 最近 ${p.last}万</span></div>
+            ${spark(p.spark, p.med, COL[k], 274, 30, "rgba(255,255,255,.28)")}
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
+              <span style="color:${SUB}">只在工作日用</span><span class="text-right">可撑 ${fmtD(p.wdRunway)} / 剩 ${fmtD(p.wdLeft)} 个工作日</span>
+              <span style="color:${SUB}">每天都用</span><span class="text-right">可撑 ${fmtD(p.runway)} 天</span>
+              <span style="color:${SUB}">缓存命中</span><span class="text-right">${p.cache}%</span>
+              <span style="color:${SUB}">本周输入 / 输出</span><span class="text-right">${p.inTok} / ${p.outTok}</span>
+            </div></div>`;
+        return `<div data-row="${k}" class="px-3 py-2.5 rounded-[18px] cursor-pointer transition-colors hover:bg-white/[0.06]" style="${tint}">
+            <div class="flex items-center justify-between gap-2">
+              <span class="flex items-center gap-2 min-w-0">${icon(k, 15)}<span class="text-[13px] font-semibold">${NAME[k]}</span></span>
+              <span class="text-[16px] font-semibold" style="color:${!st && p.s === "fast" ? RED : "#fff"}">${p.w}%</span>
+            </div>
+            <div class="flex justify-between gap-2 text-[12px] mt-1">
+              <span class="whitespace-nowrap" style="color:${!st && short ? RED : SUB}">可撑 ${fmtD(p.runway)} 天 · 重置 ${fmtD(p.rw)} 天</span>
+              <span class="whitespace-nowrap font-medium">剩 ≈ ${fmtTok(p.rem)}</span>
+            </div>
+            <div class="flex justify-between items-center gap-2 text-[12px] mt-0.5" style="color:${SUB}">
+              <span class="whitespace-nowrap">${line3}</span>${chev(open, SUB)}
+            </div>
+            ${detail}
+          </div>`;
+      }).join("");
+
+      const panel = `<div data-ctx class="${cls} f-a gtext w-[320px] rounded-[28px] p-2.5" style="color:#fff">
+          <div class="flex items-center gap-4 px-2.5 pt-2.5 pb-3">
+            ${rings(P, "panel", 84, 8.5, 2.5, !!st)}
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 text-[12px]" style="color:${SUB}">${label}</div>
+              <div class="text-[34px] font-semibold leading-none mt-1.5 tracking-tight" style="color:${bigCol}">${big}</div>
+              <div class="text-[12px] mt-2 leading-snug" style="color:${SUB}">${line}</div>
+              ${adv ? `<div class="text-[12px] mt-0.5 leading-snug" style="color:${SUB}">${adv}</div>` : ""}
+            </div>
+          </div>
+          <div class="space-y-0.5" style="opacity:${st ? .55 : 1}">${rows}</div>
+          <div class="flex justify-between px-3 pt-1.5 pb-1 text-[12px]" style="color:${FAINT}">
+            <span>${st ? `<span style="color:${AMB}">${st.mins} 分钟前更新</span>` : "17:29 更新"} · 每 60 秒刷新</span>
+            <span>右键换风格</span>
+          </div>
+        </div>`;
+      return { pill, panel };
+    }
+
+    /* ================= 精密仪器 ================= */
+    const B_BG = "#ECEAE4", B_INK = "#161616", B_SUB = "#6E6B65", B_LINE = "#CFCBC2", B_OR = "#FF4F00";
+
+    function dotsB(P, st) {
+      return `<span class="flex flex-col gap-[2.5px] shrink-0">` + ORDER.map(k => {
+        const p = P[k], alert = !st && p.s !== "ok", n = Math.round(p.w / 10);
+        let row = "";
+        for (let i = 0; i < 10; i++) {
+          const on = i < n, col = alert ? B_OR : (st ? "#9A958B" : B_INK);
+          const style = !on ? `background:${B_LINE}` : p.s === "burst" && !st ? `box-shadow:inset 0 0 0 1px ${col}` : `background:${col}`;
+          row += `<span class="inline-block w-[4px] h-[4px] rounded-full" style="${style}"></span>`;
+        }
+        return `<span class="flex gap-[2px]">${row}</span>`;
+      }).join("") + `</span>`;
+    }
+    function scaleB(p, st) {
+      const W = 292, x = v => 1 + (W - 2) * v / 100;
+      let ticks = "";
+      for (let i = 0; i <= 10; i++) {
+        const major = i % 5 === 0;
+        ticks += `<line x1="${x(i * 10)}" y1="${major ? 15 : 17}" x2="${x(i * 10)}" y2="21" stroke="#9A958B" stroke-width="1"/>`;
+      }
+      const ink = st ? "#9A958B" : B_INK;
+      const bar = p.s === "burst" && !st
+        ? `<rect x="1.5" y="6.5" width="${Math.max(0, x(p.w) - 2)}" height="5" fill="none" stroke="${B_INK}" stroke-width="1"/>`
+        : `<rect x="1" y="6" width="${x(p.w) - 1}" height="6" fill="${!st && p.s === "fast" ? B_OR : ink}"/>`;
+      const tx = x(p.t);
+      return `<svg width="${W}" height="22" viewBox="0 0 ${W} 22" class="block mt-1.5 max-w-full">
+          <rect x="1" y="6" width="${W - 2}" height="6" fill="#DDD9D1"/>${bar}
+          <rect x="1" y="13" width="${x(p.h) - 1}" height="1.5" fill="${!st && p.h < 20 ? B_OR : B_SUB}"/>
+          ${ticks}<path d="M${tx - 3.5},0 L${tx + 3.5},0 L${tx},4.6 Z" fill="${B_INK}"/></svg>`;
+    }
+
+    function renderInst(P) {
+      const st = staleInfo(), f = pickFocus(P);
+      const fi = icon(f.k, 13, !st && f.s !== "ok" ? B_OR : B_INK);
+      let txt;
+      if (st) txt = `${warnIcon(B_OR, 13)}<span style="color:${B_OR}">已过期 ${st.mins}M</span>`;
+      else if (f.s === "burst") txt = `${fi}<span>5H <span style="color:${B_OR}">${pad2(f.h)}</span></span><span style="color:${B_SUB}">${f.rh.replace(" 分钟", "M").replace(" 小时", "H")}</span>`;
+      else if (f.s === "fast") txt = `${fi}<span style="color:${B_OR}">${pad2(f.w)}%</span><span style="color:${B_SUB}">撑 ${fmtD(f.runway)}D</span>`;
+      else txt = `${fi}<span>${pad2(f.w)}%</span><span style="color:${B_SUB}">${fmtD(f.rw)}D</span>`;
+      const pill = `<div data-ctx class="pop f-mono inline-flex items-center gap-3 h-[32px] px-3 rounded-[8px] cursor-default"
+          style="background:${B_BG};color:${B_INK};box-shadow:inset 0 1px 0 rgba(255,255,255,.7),0 8px 20px rgba(0,0,0,.35)">
+          ${dotsB(P, st)}<span class="w-px h-4" style="background:${B_LINE}"></span>
+          <span class="inline-flex items-center gap-1.5 text-[12px] tracking-[.04em] whitespace-nowrap">${txt}</span></div>`;
+
+      const anyAlert = st || ORDER.some(k => P[k].s !== "ok");
+      const adv = st ? `${st.msg}，下面是上次的数据` : advice(P, f) ? `${SHORT[f.k]}：${advice(P, f)}` : "三个池子都够用";
+      const blocks = ORDER.map(k => {
+        const p = P[k], open = openRow === k, alert = !st && p.s !== "ok";
+        const hTxt = !st && p.h < 20 ? `<span style="color:${B_OR}">5H ${pad2(p.h)}</span>` : `5H ${pad2(p.h)}`;
+        const short = !st && p.runway < p.rw;
+        const detail = !open ? "" : `<div class="mt-2 pt-2 space-y-1.5 border-t" style="border-color:${B_LINE}">
+            <div class="flex justify-between text-[12px]"><span style="color:${B_SUB}">1% ≈ TOKEN</span><span>中位 ${p.med}万 · 最近 ${p.last}万</span></div>
+            ${spark(p.spark, p.med, B_INK, 292, 28, "#9A958B")}
+            <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[12px]">
+              <span style="color:${B_SUB}">只在工作日用</span><span class="text-right">撑 ${fmtD(p.wdRunway)} / 剩 ${fmtD(p.wdLeft)} 工作日</span>
+              <span style="color:${B_SUB}">每天都用</span><span class="text-right">${fmtD(p.runway)}D</span>
+              <span style="color:${B_SUB}">缓存命中</span><span class="text-right">${p.cache}%</span>
+              <span style="color:${B_SUB}">输入 / 输出</span><span class="text-right">${p.inTok} / ${p.outTok}</span>
+            </div></div>`;
+        return `<div data-row="${k}" class="mt-2.5 px-1.5 py-1.5 -mx-1.5 rounded-[6px] cursor-pointer transition-colors hover:bg-[#E2DFD8]">
+            <div class="flex items-center justify-between">
+              <span class="flex items-center gap-2">${icon(k, 14, alert ? B_OR : B_INK)}<span class="text-[12px] tracking-[.12em]">${UP[k]}</span></span>
+              <span><span class="text-[22px] leading-none font-semibold" style="color:${!st && p.s === "fast" ? B_OR : B_INK}">${pad2(p.w)}</span><span class="text-[12px] ml-0.5" style="color:${B_SUB}">%</span></span>
+            </div>
+            ${scaleB(p, st)}
+            <div class="flex justify-between text-[12px] mt-0.5" style="color:${B_SUB}">
+              <span style="color:${short ? B_OR : B_SUB}">撑 ${fmtD(p.runway)}D · 重置 ${fmtD(p.rw)}D</span><span style="color:${B_INK}">≈${fmtTok(p.rem)}</span>
+            </div>
+            <div class="flex justify-between items-center text-[12px]" style="color:${B_SUB}">
+              <span>${hTxt} · ${p.model.toUpperCase()} ${p.tps} TOK/S</span>${chev(open, B_SUB)}
+            </div>
+            ${detail}
+          </div>`;
+      }).join("");
+
+      const panel = `<div data-ctx class="f-mono w-[320px] rounded-[10px] p-3.5"
+          style="background:${B_BG};color:${B_INK};box-shadow:inset 0 1px 0 rgba(255,255,255,.7),0 24px 48px -12px rgba(0,0,0,.55)">
+          <div class="flex justify-between items-center text-[12px] tracking-[.1em]" style="color:${B_SUB}">
+            <span>QUOTA · 额度</span>
+            <span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full" style="background:${anyAlert ? B_OR : "#BDB8AE"}"></span>${st ? `<span style="color:${B_OR}">${st.mins}M 前</span>` : "17:29"}</span>
+          </div>
+          <div class="text-[12px] mt-1.5 pb-0.5" style="color:${anyAlert ? B_INK : B_SUB}">${adv}</div>
+          <div style="opacity:${st ? .55 : 1}">${blocks}</div>
+          <div class="mt-2.5 pt-2 border-t flex justify-between text-[12px]" style="border-color:${B_LINE};color:${B_SUB}"><span>每 60 秒刷新</span><span>右键换风格</span></div>
+        </div>`;
+      return { pill, panel };
+    }
+
+    /* ================= 右键菜单 ================= */
+    const MENU = [
+      { t: "立即刷新" }, { t: "打开用量页" }, { sep: 1 }, { label: "外观" },
+      { theme: "clear", t: "透明玻璃" }, { theme: "dark", t: "深色玻璃" }, { theme: "inst", t: "精密仪器" },
+      { sep: 1 }, { t: "窗口置顶", check: true }, { t: "收起到托盘" }, { t: "退出" }
+    ];
+    function menuHTML() {
+      const inst = theme === "inst";
+      const box = inst
+        ? `class="f-mono menu-in w-[184px] rounded-[8px] p-1 text-[12px]" style="background:${B_BG};color:${B_INK};box-shadow:0 0 0 1px ${B_LINE},0 12px 28px rgba(0,0,0,.4)"`
+        : `class="glass ${theme === "dark" ? "dark" : ""} f-a gtext menu-in w-[184px] rounded-[14px] p-1.5 text-[13px]" style="color:#fff"`;
+      const hover = inst ? "hover:bg-[#DDD9D1]" : "hover:bg-white/[0.14]";
+      const sub = inst ? B_SUB : "rgba(255,255,255,.6)";
+      const sepC = inst ? B_LINE : "rgba(255,255,255,.16)";
+      const check = `<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2L5 8.6L9.5 3.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      const items = MENU.map(m => {
+        if (m.sep) return `<div class="my-1 mx-2 h-px" style="background:${sepC}"></div>`;
+        if (m.label) return `<div class="px-2.5 pt-1 pb-0.5 text-[12px]" style="color:${sub}">${m.label}</div>`;
+        const on = m.theme ? m.theme === theme : !!m.check;
+        return `<div ${m.theme ? `data-theme="${m.theme}"` : "data-act"} class="flex items-center gap-2 px-2.5 py-1.5 rounded-[${inst ? 4 : 8}px] cursor-pointer ${hover}">
+            <span class="w-3 inline-flex">${on ? check : ""}</span><span>${m.t}</span></div>`;
+      }).join("");
+      return `<div ${box}>${items}</div>`;
+    }
+    const menuEl = document.getElementById("menu"), stageEl = document.getElementById("stage");
+    function hideMenu() { menuEl.classList.add("hidden"); }
+    stageEl.addEventListener("contextmenu", e => {
+      if (!e.target.closest("[data-ctx]")) return;
+      e.preventDefault();
+      menuEl.innerHTML = menuHTML();
+      menuEl.classList.remove("hidden");
+      const r = stageEl.getBoundingClientRect();
+      const x = Math.min(e.clientX - r.left, r.width - menuEl.offsetWidth - 8);
+      const y = Math.min(e.clientY - r.top, r.height - menuEl.offsetHeight - 8);
+      menuEl.style.left = Math.max(8, x) + "px";
+      menuEl.style.top = Math.max(8, y) + "px";
+    });
+    menuEl.addEventListener("click", e => {
+      const t = e.target.closest("[data-theme]");
+      if (t) { theme = t.dataset.theme; hideMenu(); render(true); return; }
+      if (e.target.closest("[data-act]")) hideMenu();
+    });
+    document.addEventListener("click", e => { if (!e.target.closest("#menu")) hideMenu(); });
+    document.addEventListener("keydown", e => { if (e.key === "Escape") hideMenu(); });
+
+    /* ================= 渲染 ================= */
+    const prev = {};
+    function applyAnims(root) {
+      const els = [...root.querySelectorAll("[data-k]")];
+      els.forEach(el => el.style.setProperty(el.dataset.p, prev[el.dataset.k] ?? el.dataset.v));
+      root.getBoundingClientRect();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        els.forEach(el => { el.style.setProperty(el.dataset.p, el.dataset.v); prev[el.dataset.k] = el.dataset.v; });
+      }));
+    }
+    function paintSeg(sel, attr, val) {
+      document.querySelectorAll(`${sel} button`).forEach(b => {
+        const on = b.dataset[attr] === val;
+        b.style.background = on ? "var(--primary)" : "transparent";
+        b.style.color = on ? "var(--primary-foreground)" : "var(--muted-foreground)";
+      });
+    }
+    function paintWall() {
+      const W = WALL[wall];
+      stageEl.style.background = W.bg;
+      ["d1", "d2", "d3"].forEach((id, i) => document.getElementById(id).style.backgroundColor = W.d[i]);
+      document.getElementById("d4").style.borderColor = W.d[3];
+      document.querySelectorAll("#wallSeg button").forEach(b => {
+        b.style.boxShadow = b.dataset.w === wall ? "0 0 0 2px var(--background), 0 0 0 3.5px var(--foreground)" : "0 0 0 1px var(--card-border)";
+      });
+    }
+    function render(swap) {
+      gid = 0;
+      paintSeg("#themeSeg", "t", theme);
+      paintSeg("#scenSeg", "s", scen);
+      paintWall();
+      const P = pools();
+      const out = theme === "inst" ? renderInst(P) : renderGlass(P, theme === "dark");
+      const pill = document.getElementById("pill"), panel = document.getElementById("panel");
+      pill.innerHTML = out.pill; panel.innerHTML = out.panel;
+      if (swap) [pill, panel].forEach(el => { el.classList.remove("swap"); void el.offsetWidth; el.classList.add("swap"); });
+      panel.querySelectorAll("[data-row]").forEach(el => el.addEventListener("click", () => {
+        openRow = openRow === el.dataset.row ? null : el.dataset.row; render(false);
+      }));
+      applyAnims(pill); applyAnims(panel);
+    }
+
+    document.getElementById("wallSeg").innerHTML = Object.keys(WALL).map(k =>
+      `<button data-w="${k}" title="${k}" class="w-[18px] h-[18px] rounded-full cursor-pointer" style="background:${WALL[k].swatch}"></button>`).join("");
+    document.querySelectorAll("#themeSeg button").forEach(b => b.addEventListener("click", () => { theme = b.dataset.t; render(true); }));
+    document.querySelectorAll("#scenSeg button").forEach(b => b.addEventListener("click", () => { scen = b.dataset.s; render(false); }));
+    document.querySelectorAll("#wallSeg button").forEach(b => b.addEventListener("click", () => { wall = b.dataset.w; render(false); }));
+    render(false);
+  </script>
+</body>
+</html>
