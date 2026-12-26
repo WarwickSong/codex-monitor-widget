@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime
 
-from forecast import forecast, weekday_rate_from_history, working_hours_between
+from forecast import forecast, working_hours_between
 
 
 class TestWorkingHours(unittest.TestCase):
@@ -58,14 +58,73 @@ class TestForecast(unittest.TestCase):
         self.assertAlmostEqual(f.rate_wd, 20.0 / 96.0)  # 观测期工作日 96h
 
 
-class TestHistoryRate(unittest.TestCase):
-    def test_insufficient_span_returns_none(self):
-        samples = [(datetime(2026, 10, 15, 12), 10.0), (datetime(2026, 10, 16, 12), 30.0)]
-        self.assertIsNone(weekday_rate_from_history(samples, now=datetime(2026, 10, 16, 12)))
+class TestRatePooling(unittest.TestCase):
+    def test_short_current_pools_previous(self):
+        # 当前窗口只过了 24h，和上一周期合并；只累加正增量
+        samples = [
+            (datetime(2026, 10, 4, 12), 0.0),    # 周日
+            (datetime(2026, 10, 5, 12), 10.0),   # 周一 +10
+            (datetime(2026, 10, 10, 12), 10.0),
+            (datetime(2026, 10, 11, 12), 10.0),  # 当前窗口起点
+            (datetime(2026, 10, 12, 12), 30.0),  # 周一 +20
+        ]
+        f = forecast(30.0, datetime(2026, 10, 18, 12), 10080,
+                     now=datetime(2026, 10, 12, 12), history_samples=samples)
+        self.assertFalse(f.fallback_wd)
+        # 上一窗口 +10/144h，当前 +20/24h
+        self.assertAlmostEqual(f.rate_all, 30.0 / 168.0)
+        # 上一窗口工作日 +10/120h，当前 +20/12h
+        self.assertAlmostEqual(f.rate_wd, 30.0 / 132.0)
 
-    def test_nonpositive_usage_returns_none(self):
-        samples = [(datetime(2026, 10, 12, 12), 30.0), (datetime(2026, 10, 16, 12), 30.0)]
-        self.assertIsNone(weekday_rate_from_history(samples, now=datetime(2026, 10, 16, 12)))
+    def test_reset_negative_is_ignored(self):
+        samples = [
+            (datetime(2026, 10, 4, 12), 0.0),
+            (datetime(2026, 10, 5, 12), 100.0),  # 上一周期打满
+            (datetime(2026, 10, 11, 12), 0.0),   # 新周期从 0 开始
+            (datetime(2026, 10, 11, 18), 20.0),
+            (datetime(2026, 10, 12, 0), 15.0),   # 服务端回退 -5，跳过
+            (datetime(2026, 10, 12, 12), 35.0),
+        ]
+        f = forecast(35.0, datetime(2026, 10, 18, 12), 10080,
+                     now=datetime(2026, 10, 12, 12), history_samples=samples)
+        self.assertFalse(f.fallback_wd)
+        # 正增量：上一周期 100 + 当前 20 + 20；负的 -5 不参与
+        self.assertAlmostEqual(f.rate_all, 140.0 / 48.0)
+        self.assertGreater(f.rate_all, 0)
+
+    def test_stable_current_ignores_previous(self):
+        # 当前窗口已过 5 天，直接用当前窗口，不再混入上一周期
+        samples = [
+            (datetime(2026, 10, 1, 12), 0.0),
+            (datetime(2026, 10, 2, 12), 90.0),   # 上一周期异常高
+            (datetime(2026, 10, 9, 12), 0.0),
+            (datetime(2026, 10, 11, 12), 20.0),
+            (datetime(2026, 10, 14, 12), 30.0),
+        ]
+        f = forecast(30.0, datetime(2026, 10, 16, 12), 10080,
+                     now=datetime(2026, 10, 14, 12), history_samples=samples)
+        self.assertFalse(f.fallback_wd)
+        self.assertAlmostEqual(f.rate_all, 30.0 / 120.0)
+
+    def test_short_history_without_previous_falls_back(self):
+        samples = [
+            (datetime(2026, 10, 11, 12), 0.0),
+            (datetime(2026, 10, 12, 12), 20.0),
+        ]
+        f = forecast(20.0, datetime(2026, 10, 18, 12), 10080,
+                     now=datetime(2026, 10, 12, 12), history_samples=samples)
+        self.assertTrue(f.fallback_wd)
+        self.assertAlmostEqual(f.rate_all, 20.0 / 24.0)
+        self.assertAlmostEqual(f.rate_wd, 20.0 / 12.0)
+
+    def test_flat_history_falls_back(self):
+        samples = [
+            (datetime(2026, 10, 11, 12), 30.0),
+            (datetime(2026, 10, 12, 12), 30.0),
+        ]
+        f = forecast(30.0, datetime(2026, 10, 18, 12), 10080,
+                     now=datetime(2026, 10, 12, 12), history_samples=samples)
+        self.assertTrue(f.fallback_wd)
 
 
 if __name__ == "__main__":

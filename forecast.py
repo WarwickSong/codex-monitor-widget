@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 MIN_ELAPSED_H = 0.5  # 防除零下限
+MIN_STABLE_SPAN_H = 3 * 24  # 当前窗口满 3 天才单独使用；否则和上一周期合并
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,7 @@ class Forecast:
     remaining_wd_h: float     # 距重置工作日小时
     working_day: Scenario     # 工作日节奏（只在周一~五用）
     every_day: Scenario       # 每天都用（含周末）
-    fallback_wd: bool         # 工作日速率是否来自保守回退
+    fallback_wd: bool         # 速率是否来自样本不足的保守回退
 
 
 def working_hours_between(start: datetime, end: datetime) -> float:
@@ -44,51 +45,82 @@ def working_hours_between(start: datetime, end: datetime) -> float:
     return total
 
 
-def weekday_rate_from_history(samples, now=None, min_days=3.0):
-    """由本地历史快照估计工作日小时速率。
+def _window_rate(samples, start: datetime, end: datetime, include_end: bool):
+    """一个额度窗口内的 (总消耗%, 工作日消耗%, 观测小时, 工作日小时)。
 
-    samples: [(datetime, used_pct)] 升序；相邻样本净增量按区间中点
-    归属工作日/周末。覆盖时长不足 min_days 天、或工作日增量为非正
-    时返回 None（调用方走保守回退）。
+    负增量（周重置、服务端回退）直接跳过，避免污染速率。
     """
-    now = now or datetime.now()
-    pts = [(t, u) for t, u in samples if t <= now]
+    if include_end:
+        pts = [(t, u) for t, u in samples if start <= t <= end]
+    else:
+        pts = [(t, u) for t, u in samples if start <= t < end]
+    pts.sort()
     if len(pts) < 2:
         return None
     span_h = (pts[-1][0] - pts[0][0]).total_seconds() / 3600
-    if span_h < min_days * 24:
+    if span_h < MIN_ELAPSED_H:
         return None
-    wd_used = 0.0
+    total = wd = 0.0
     for (t1, u1), (t2, u2) in zip(pts, pts[1:]):
+        delta = u2 - u1
+        if delta <= 0:
+            continue
+        total += delta
         mid = t1 + (t2 - t1) / 2
         if mid.weekday() < 5:
-            wd_used += u2 - u1
-    wd_hours = working_hours_between(pts[0][0], pts[-1][0])
-    if wd_hours <= 0 or wd_used <= 0:
+            wd += delta
+    wd_h = working_hours_between(pts[0][0], pts[-1][0])
+    if total <= 0 or wd_h <= 0:
         return None
-    return wd_used / wd_hours
+    return total, wd, span_h, wd_h
+
+
+def _pooled_rates(samples, window_start: datetime, window_minutes: int, now: datetime):
+    """当前窗口 + 上一窗口合并后的 (全时段速率, 工作日速率)。
+
+    当前窗口不足 3 天时和上一周期合并，避免首日爆发被直接外推；
+    合并只累加正增量，跨周重置的负跳变不会进入分子。
+    """
+    prev_start = window_start - timedelta(minutes=window_minutes)
+    cur = _window_rate(samples, window_start, now, include_end=True)
+    prev = _window_rate(samples, prev_start, window_start, include_end=False)
+    if cur and cur[2] >= MIN_STABLE_SPAN_H:
+        parts = [cur]
+    elif prev:
+        parts = [p for p in (cur, prev) if p]
+    else:
+        return None
+    if not parts:
+        return None
+    total = sum(p[0] for p in parts)
+    wd = sum(p[1] for p in parts)
+    span = sum(p[2] for p in parts)
+    wd_h = sum(p[3] for p in parts)
+    if total <= 0 or span <= 0 or wd_h <= 0:
+        return None
+    return total / span, wd / wd_h
 
 
 def forecast(used_pct, resets_at, window_minutes, now=None, history_samples=None):
     """计算双口径预估。
 
     used_pct: 窗口已用%；resets_at: 重置时刻；window_minutes: 窗口长度；
-    history_samples: [(datetime, used_pct)]，用于把速率拆到工作日/周末。
+    history_samples: [(datetime, used_pct)]，用于估计实际速率。
+    两个口径使用同一段（当前 + 必要时上一周期）样本，只累加正增量。
     """
     now = now or datetime.now()
     used = max(0.0, min(100.0, float(used_pct)))
     window_start = resets_at - timedelta(minutes=window_minutes)
 
     elapsed_all_h = max((now - window_start).total_seconds() / 3600, MIN_ELAPSED_H)
-    rate_all = used / elapsed_all_h
-
     elapsed_wd_h = max(working_hours_between(window_start, now), MIN_ELAPSED_H)
-    fallback_wd = True
+    rate_all = used / elapsed_all_h
     rate_wd = used / elapsed_wd_h  # 保守回退：全部消耗视为工作日发生
+    fallback_wd = True
     if history_samples:
-        est = weekday_rate_from_history(history_samples, now=now)
-        if est is not None:
-            rate_wd = est
+        pooled = _pooled_rates(history_samples, window_start, window_minutes, now)
+        if pooled is not None:
+            rate_all, rate_wd = pooled
             fallback_wd = False
 
     remaining_all_h = max((resets_at - now).total_seconds() / 3600, 0.0)
