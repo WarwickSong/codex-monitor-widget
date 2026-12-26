@@ -101,22 +101,46 @@ class TestParseTranscript(unittest.TestCase):
 
 
 class TestAgyInferenceAndCalibration(unittest.TestCase):
-    def test_dominant_model_not_averaged(self):
+    def test_prefers_latest_active_model_over_higher_earlier_volume(self):
         from agy_tokens import TranscriptTokens
         now = 1_800_000_000.0
         tr = TranscriptTokens(
             conv_id="c1",
             end_ts=now,
-            steps=[],
+            steps=[
+                (now - 1200, "gemini", "gemini-4-helium-high", 1000, 5000, 4000),
+                (now - 30, "gemini", "gemini-4-carbon-medium", 1000, 5000, 600),
+            ],
             speed_recs=[
-                (now - 60, "gemini", "gemini-4-helium-high", 3000, 10.0),   # 300 tok/s, 3000 out (dominant)
-                (now - 60, "gemini", "gemini-4-carbon-high", 800, 10.0),    # 80 tok/s, 800 out
+                (now - 1200, "gemini", "gemini-4-helium-high", 4000, 15.0),   # 266.7 tok/s, larger volume but older
+                (now - 30, "gemini", "gemini-4-carbon-medium", 600, 7.5),     # 80.0 tok/s, latest active model
             ],
         )
         stats = agy_inference_stats([tr], "gemini", window_min=60.0, now=now)
-        self.assertEqual(stats["model"], "Helium")
-        self.assertAlmostEqual(stats["rate"], 300.0)
+        self.assertEqual(stats["model"], "Carbon")
+        self.assertAlmostEqual(stats["rate"], 80.0)
         self.assertEqual(stats["convs"], 1)
+
+    def test_stepped_series_from_fractional_start(self):
+        from agy_tokens import TranscriptTokens
+        resets = 1_800_500_000
+        tr = TranscriptTokens(
+            conv_id="c1",
+            end_ts=120.0,
+            steps=[
+                (105.0, "gemini", "gemini-4-carbon-high", 400_000, 3_600_000, 0),
+                (115.0, "gemini", "gemini-4-carbon-high", 300_000, 2_700_000, 0),
+            ],
+            speed_recs=[],
+        )
+        # Starts at 5.8%, crosses 6.8% and 7.9% (+2.1% total, only 1 integer bucket [6,7])
+        raw_history = [
+            (100.0, 5.8, resets),
+            (110.0, 6.8, resets),
+            (120.0, 7.9, resets),
+        ]
+        cal = agy_calibration([tr], "gemini", raw_history)
+        self.assertGreaterEqual(len(cal["eq_series"]), 2)
 
     def test_fallback_to_24h_when_recent_window_empty(self):
         from agy_tokens import TranscriptTokens

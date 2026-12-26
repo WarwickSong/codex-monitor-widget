@@ -126,6 +126,23 @@ class TestRatePooling(unittest.TestCase):
                      now=datetime(2026, 10, 12, 12), history_samples=samples)
         self.assertTrue(f.fallback_wd)
 
+    def test_weekend_cold_start_does_not_explode(self):
+        # 2026-12-26 是周六：16:57 首次开窗，21:16 已用 5.9%，不应外推成 2.8 天或 0.3 个工作日
+        now = datetime(2026, 12, 26, 21, 16)
+        resets = datetime(2027, 1, 2, 16, 57)
+        f = forecast(5.9, resets, 10080, now=now)
+        self.assertTrue(f.fallback_wd)
+        self.assertGreater(f.every_day.days_left, 12.0)
+        self.assertGreater(f.every_day.end_remaining_pct, 50.0)
+        self.assertGreater(f.working_day.days_left, 12.0)
+
+    def test_monday_midnight_after_weekend_window_has_floor(self):
+        # 周六 17:00 开窗，周一 00:05 已用 15%（工作日仅过 5 分钟），不应除以 0.5h
+        now = datetime(2026, 12, 28, 0, 5)
+        resets = datetime(2027, 1, 2, 17, 0)
+        f = forecast(15.0, resets, 10080, now=now)
+        self.assertAlmostEqual(f.rate_wd, 15.0 / 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

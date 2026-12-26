@@ -307,10 +307,14 @@ class TestMarginalAndUsage(unittest.TestCase):
             s = session_totals(f)
             self.assertEqual(s.model, "gpt-5.4")
         s1 = SessionTokens(
-            end_ts=now, resets_at=None, pct_end=None, thread_id="r1",
-            model="gpt-5.4", token_recs=[(now - 60, "t1", 900, 9.0)],
+            end_ts=now - 300, resets_at=None, pct_end=None, thread_id="r1",
+            model="gpt-5-mini", token_recs=[(now - 300, "t1", 4000, 20.0)],
         )
-        stats = inference_stats([s1], window_min=60, now=now)
+        s2 = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="r2",
+            model="gpt-5.4", token_recs=[(now - 20, "t2", 900, 9.0)],
+        )
+        stats = inference_stats([s1, s2], window_min=60, now=now)
         self.assertEqual(stats["model"], "GPT-5.4")
 
 

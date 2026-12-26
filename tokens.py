@@ -340,7 +340,7 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
         return thread
 
     convs: dict[str, list] = {}  # 根对话 -> [输出 token, 响应生成秒数]
-    model_out: dict[str, int] = {}
+    model_meta: dict[str, list] = {}  # raw_model -> [latest_ts, total_out]
     for s in sessions:
         if s.thread_source == "guardian_review":
             continue
@@ -354,20 +354,22 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
             c[0] += out
             c[1] += secs
             if s.model:
-                model_out[s.model] = model_out.get(s.model, 0) + out
+                m = model_meta.setdefault(s.model, [-1.0, 0])
+                m[0] = max(m[0], ts)
+                m[1] += out
 
-    dominant = max(model_out, key=model_out.get) if model_out else None
+    chosen = max(model_meta, key=lambda k: (model_meta[k][0], model_meta[k][1])) if model_meta else None
     rates = [out / secs for out, secs in convs.values()
              if secs >= MIN_RATE_SECS and out >= MIN_RATE_OUT]
     if not rates:
-        return {"rate": None, "convs": 0, "model": pretty_model_name(dominant)}
+        return {"rate": None, "convs": 0, "model": pretty_model_name(chosen)}
     return {
         "rate": statistics.median(rates),
         "convs": len(rates),
         "out": sum(out for out, _ in convs.values()),
         "secs": sum(secs for _, secs in convs.values()),
         "window_min": window_min,
-        "model": pretty_model_name(dominant),
+        "model": pretty_model_name(chosen),
     }
 
 

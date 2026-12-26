@@ -112,8 +112,18 @@ def forecast(used_pct, resets_at, window_minutes, now=None, history_samples=None
     used = max(0.0, min(100.0, float(used_pct)))
     window_start = resets_at - timedelta(minutes=window_minutes)
 
-    elapsed_all_h = max((now - window_start).total_seconds() / 3600, MIN_ELAPSED_H)
-    elapsed_wd_h = max(working_hours_between(window_start, now), MIN_ELAPSED_H)
+    raw_all_h = (now - window_start).total_seconds() / 3600
+    raw_wd_h = working_hours_between(window_start, now)
+    is_multi_day = window_minutes >= 1440
+    # 跨天窗口无历史样本时，至少按 1 个完整昼夜（24h）做分母，避免开窗几小时的活跃会话被放大成全天连轴转
+    elapsed_all_h = max(raw_all_h, 24.0 if is_multi_day else MIN_ELAPSED_H)
+    if raw_wd_h <= 0.0:
+        # 周末首次开窗尚无工作日观测时长，回退到全天速率，避免除以 0.5h 爆炸
+        elapsed_wd_h = elapsed_all_h
+    elif is_multi_day:
+        elapsed_wd_h = max(raw_wd_h, min(elapsed_all_h, 12.0))
+    else:
+        elapsed_wd_h = max(raw_wd_h, MIN_ELAPSED_H)
     rate_all = used / elapsed_all_h
     rate_wd = used / elapsed_wd_h  # 保守回退：全部消耗视为工作日发生
     fallback_wd = True

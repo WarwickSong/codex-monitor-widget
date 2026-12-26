@@ -178,9 +178,11 @@ def _collect_speed_buckets(
         for ts, p_id, raw_model, out_t, secs in tr.speed_recs:
             if p_id != pool_id or ts < cut_ts or ts > now_ts or out_t <= 0 or secs <= 0:
                 continue
-            b = buckets.setdefault((tr.conv_id, raw_model), [0, 0.0])
+            pretty = pretty_model_name(raw_model) or raw_model
+            b = buckets.setdefault((tr.conv_id, pretty), [0, 0.0, ts])
             b[0] += out_t
             b[1] += secs
+            b[2] = max(b[2], ts)
     return {k: v for k, v in buckets.items() if v[1] >= MIN_RATE_SECS and v[0] >= MIN_RATE_OUT}
 
 
@@ -191,30 +193,37 @@ def agy_inference_stats(
     fallback_min: float = 24 * 60.0,
     now: Optional[float] = None,
 ) -> dict:
-    """统计指定池子主力模型的近似吞吐（不混平均不同模型，如 Helium 与 Carbon）。"""
+    """统计指定池子最近一次响应模型的近似吞吐（不混平均不同模型，如 Helium 与 Carbon）。"""
     now_ts = time.time() if now is None else now
     valid = _collect_speed_buckets(transcripts, pool_id, now_ts - window_min * 60.0, now_ts)
     if not valid and fallback_min > window_min:
         valid = _collect_speed_buckets(transcripts, pool_id, now_ts - fallback_min * 60.0, now_ts)
 
-    if not valid:
-        last_ts = -1.0
-        last_model = None
-        for tr in transcripts:
-            for ts, p_id, raw_model, _i, _c, _o in tr.steps:
-                if p_id == pool_id and ts >= last_ts:
+    latest_step_ts: dict[str, float] = {}
+    last_ts = -1.0
+    last_pretty = None
+    for tr in transcripts:
+        for ts, p_id, raw_model, _i, _c, _o in tr.steps:
+            if p_id == pool_id and ts <= now_ts:
+                pretty = pretty_model_name(raw_model) or raw_model
+                latest_step_ts[pretty] = max(latest_step_ts.get(pretty, -1.0), ts)
+                if ts >= last_ts:
                     last_ts = ts
-                    last_model = raw_model
-        return {"rate": None, "model": pretty_model_name(last_model), "convs": 0}
+                    last_pretty = pretty
 
-    model_out: dict[str, int] = {}
-    for (_cid, raw_model), (out_t, _secs) in valid.items():
-        model_out[raw_model] = model_out.get(raw_model, 0) + out_t
-    dominant = max(model_out, key=model_out.get)
-    rates = [out_t / secs for (_cid, raw_model), (out_t, secs) in valid.items() if raw_model == dominant]
+    if not valid:
+        return {"rate": None, "model": last_pretty, "convs": 0}
+
+    model_meta: dict[str, list] = {}  # pretty -> [latest_ts, total_out]
+    for (_cid, pretty), (out_t, _secs, rec_ts) in valid.items():
+        m = model_meta.setdefault(pretty, [-1.0, 0])
+        m[0] = max(m[0], rec_ts, latest_step_ts.get(pretty, -1.0))
+        m[1] += out_t
+    chosen = max(model_meta, key=lambda p: (model_meta[p][0], model_meta[p][1]))
+    rates = [out_t / secs for (_cid, pretty), (out_t, secs, _ts) in valid.items() if pretty == chosen]
     return {
         "rate": statistics.median(rates),
-        "model": pretty_model_name(dominant),
+        "model": chosen,
         "convs": len(rates),
     }
 
@@ -267,10 +276,20 @@ def agy_calibration(
         bottom, top = pts[0][1], pts[-1][1]
         k0 = int(math.ceil(bottom))
         k1 = int(math.floor(top)) - 1
+        win_pts: list[dict] = []
         for k in range(k0, k1 + 1):
             v = _window_bucket(pts, k)
             if v > 0:
-                series.append({"v": v, "w": key})
+                win_pts.append({"v": v, "w": key})
+        if len(win_pts) < 2 and (top - bottom) >= 1.0:
+            win_pts = []
+            cur_p = bottom
+            while cur_p + 1.0 <= top + 1e-9:
+                v = _cum_at(pts, cur_p + 1.0) - _cum_at(pts, cur_p)
+                if v > 0:
+                    win_pts.append({"v": v, "w": key})
+                cur_p += 1.0
+        series.extend(win_pts)
 
         if polls[-1][0] >= latest_poll_ts:
             latest_poll_ts = polls[-1][0]
