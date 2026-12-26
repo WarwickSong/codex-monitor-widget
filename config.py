@@ -14,11 +14,16 @@ AUTH_JSON = CODEX_DIR / "auth.json"
 USAGE_API = "https://chatgpt.com/backend-api/wham/usage"
 USAGE_PAGE = "https://chatgpt.com/codex/settings/usage"
 
+ANTIGRAVITY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+
 POLL_INTERVAL_SEC = 60  # 额度轮询间隔（状态查询接口，不消耗额度；太密会被网关限流）
+AGY_MAX_BACKOFF_SEC = 300  # agy 连续失败时的最大退避间隔（秒）
+STALE_CYCLES = 3  # 连续失败达到 N 次后标记数据过期
 
 # —— UI ——
-COLLAPSED_H = 32              # 折叠胶囊高度 px
-PANEL_W, PANEL_H = 260, 316   # 展开面板尺寸 px（2×2 卡片网格）
+DEFAULT_THEME = "dark_glass"
+COLLAPSED_H = 34              # 折叠胶囊高度 px
+PANEL_W, PANEL_H = 320, 340   # 展开面板尺寸 px
 EXPAND_MS = 150               # 展开/收起动画时长
 
 COLOR_GREEN = "#34d399"

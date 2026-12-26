@@ -5,7 +5,8 @@ from pathlib import Path
 
 from tokens import (
     SessionTokens, cache_hit_rate, fmt_tok, inference_stats,
-    marginal_series, marginal_token_stats, refresh, session_totals, window_usage,
+    marginal_series, marginal_token_stats, pretty_model_name, refresh,
+    session_totals, window_usage,
 )
 
 
@@ -280,6 +281,37 @@ class TestMarginalAndUsage(unittest.TestCase):
         self.assertEqual(fmt_tok(999), "999")
         self.assertEqual(fmt_tok(35_000), "4万")
         self.assertEqual(fmt_tok(716_462_780), "7.16亿")
+
+    def test_pretty_model_name(self):
+        self.assertEqual(pretty_model_name("gemini-4-carbon-high"), "Carbon")
+        self.assertEqual(pretty_model_name("gemini-4-helium-medium"), "Helium")
+        self.assertEqual(pretty_model_name("gemini-4-neon-xhigh"), "Neon")
+        self.assertEqual(pretty_model_name("gemini-4-hydrogen-low"), "Hydrogen")
+        self.assertEqual(pretty_model_name("claude-opus-5-5-high"), "Opus 5.5")
+        self.assertEqual(pretty_model_name("claude-sonnet-4-5-thinking"), "Sonnet 4.5")
+        self.assertEqual(pretty_model_name("gpt-5.4-high"), "GPT-5.4")
+        self.assertEqual(pretty_model_name("gpt-5-codex"), "GPT-5 Codex")
+        self.assertEqual(pretty_model_name("o4-mini"), "o4-mini")
+        self.assertIsNone(pretty_model_name(None))
+        self.assertIsNone(pretty_model_name(""))
+
+    def test_codex_model_captured_in_session_and_inference_stats(self):
+        now = 100_000.0
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "rollout-2026-10-30T10-00-00-01a1-1.jsonl"
+            f.write_text("\n".join([
+                '{"timestamp":"2026-10-30T02:00:00Z","type":"session_meta",'
+                '"payload":{"id":"r1","model":"gpt-5.4"}}',
+                _count_evt("2026-10-30T02:00:41Z", 100, 0, 10, "1.0", 1000),
+            ]), encoding="utf-8")
+            s = session_totals(f)
+            self.assertEqual(s.model, "gpt-5.4")
+        s1 = SessionTokens(
+            end_ts=now, resets_at=None, pct_end=None, thread_id="r1",
+            model="gpt-5.4", token_recs=[(now - 60, "t1", 900, 9.0)],
+        )
+        stats = inference_stats([s1], window_min=60, now=now)
+        self.assertEqual(stats["model"], "GPT-5.4")
 
 
 if __name__ == "__main__":

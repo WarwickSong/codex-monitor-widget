@@ -18,9 +18,46 @@ RECENT_RETENTION_SEC = 2 * 3600  # 吞吐统计只保留最近 2 小时事件
 
 # rollout-<ts>-<会话id>[_<续聊id>].jsonl：续聊文件的累计值包含前史，按首个 uuid 去重
 _CONV_RE = re.compile(r"rollout-[\dT:-]+-([0-9a-f-]{36})(?:_[0-9a-f-]{36})?\.jsonl$")
+_CLAUDE_MODEL_RE = re.compile(r"claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?", re.IGNORECASE)
+_EFFORT_SUFFIX_RE = re.compile(r"-(?:high|medium|low|xhigh|max|thinking)$", re.IGNORECASE)
 
 # {path: (mtime_ns, size, SessionTokens)} 进程内缓存，跨轮询只增量读变动文件
 _CACHE: dict[str, tuple[int, int, Optional["SessionTokens"]]] = {}
+
+
+def pretty_model_name(raw: Optional[str]) -> Optional[str]:
+    """把内部模型 ID 整理成适合放在紧凑行里的短名称。"""
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    low = s.lower()
+    if "gemini" in low or low.startswith("orchestrator"):
+        for token, label in (
+            ("flash-lite", "Flash-Lite"),
+            ("flash_lite", "Flash-Lite"),
+            ("neon", "Neon"),
+            ("carbon", "Carbon"),
+            ("helium", "Helium"),
+            ("hydrogen", "Hydrogen"),
+            ("flash", "Flash"),
+        ):
+            if token in low:
+                return label
+    m = _CLAUDE_MODEL_RE.search(low)
+    if m:
+        family = m.group(1).capitalize()
+        major, minor = m.group(2), m.group(3)
+        return f"{family} {major}.{minor}" if minor else f"{family} {major}"
+    cleaned = _EFFORT_SUFFIX_RE.sub("", s)
+    clow = cleaned.lower()
+    if clow.startswith("gpt-"):
+        rest = cleaned[4:]
+        if rest.lower().endswith("-codex"):
+            return f"GPT-{rest[:-6]} Codex"
+        return f"GPT-{rest}"
+    return cleaned
 
 
 @dataclass
@@ -34,6 +71,7 @@ class SessionTokens:
     thread_id: Optional[str] = None
     parent_id: Optional[str] = None
     thread_source: Optional[str] = None
+    model: Optional[str] = None
     token_recs: list = field(default_factory=list)   # (ts, turn_id, output_tokens, 响应生成秒数)
     count_samples: list = field(default_factory=list)  # (ts, pct, resets_at, 输入, 缓存, 输出)
 
@@ -92,6 +130,7 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
     first = last = None
     thread_id = parent_id = None
     thread_source = None
+    model = None
     token_recs: list = []
     count_samples: list = []
     pending_starts: list = []
@@ -110,10 +149,20 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                     thread_id = pay.get("id") or thread_id
                     parent_id = pay.get("parent_thread_id") or parent_id
                     thread_source = pay.get("thread_source") or thread_source
+                    model = pay.get("model") or model
                     src = pay.get("source")
                     if isinstance(src, dict):
                         spawn = (src.get("subagent") or {}).get("thread_spawn") or {}
                         parent_id = parent_id or spawn.get("parent_thread_id")
+                    continue
+                if '"turn_context"' in line:
+                    try:
+                        evt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if evt.get("type") == "turn_context":
+                        pay = evt.get("payload") or {}
+                        model = pay.get("model") or model
                     continue
                 if '"response_item"' in line:
                     try:
@@ -209,6 +258,7 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
         thread_id=thread_id,
         parent_id=parent_id,
         thread_source=thread_source,
+        model=model,
         token_recs=token_recs,
         count_samples=count_samples,
     )
@@ -290,6 +340,7 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
         return thread
 
     convs: dict[str, list] = {}  # 根对话 -> [输出 token, 响应生成秒数]
+    model_out: dict[str, int] = {}
     for s in sessions:
         if s.thread_source == "guardian_review":
             continue
@@ -302,17 +353,21 @@ def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
             c = convs.setdefault(r, [0, 0.0])
             c[0] += out
             c[1] += secs
+            if s.model:
+                model_out[s.model] = model_out.get(s.model, 0) + out
 
+    dominant = max(model_out, key=model_out.get) if model_out else None
     rates = [out / secs for out, secs in convs.values()
              if secs >= MIN_RATE_SECS and out >= MIN_RATE_OUT]
     if not rates:
-        return {"rate": None, "convs": 0}
+        return {"rate": None, "convs": 0, "model": pretty_model_name(dominant)}
     return {
         "rate": statistics.median(rates),
         "convs": len(rates),
         "out": sum(out for out, _ in convs.values()),
         "secs": sum(secs for _, secs in convs.values()),
         "window_min": window_min,
+        "model": pretty_model_name(dominant),
     }
 
 
