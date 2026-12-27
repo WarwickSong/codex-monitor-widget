@@ -279,6 +279,54 @@ class TestLiveBackdrop(unittest.TestCase):
             mgr.shutdown()
             w.close()
 
+    def test_atomic_drag_prebakes_overlay_layers_and_reuses_cache(self):
+        from unittest.mock import patch
+        from themes.live_backdrop import SHARED_LIVE_BACKDROP, get_window_phys_rect
+        from widget import QuotaWidget
+
+        w = QuotaWidget(enable_tray=False, enable_live_backdrop=False)
+        w.set_theme("clear_glass")
+        w.show()
+        w._expand()
+        _APP.processEvents()
+
+        old_rect = get_window_phys_rect(int(w.popup.winId()))
+        self.assertIsNotNone(old_rect)
+        try:
+            with patch("themes.live_backdrop._virtual_screen_rect", return_value=(0, 0, 1200, 900)), \
+                 patch("themes.live_backdrop.capture_screen_bgra",
+                       return_value=bytes((0xCC, 0x99, 0x55, 0xFF)) * (1200 * 900)):
+                SHARED_LIVE_BACKDROP.register(w.popup)
+                SHARED_LIVE_BACKDROP._enabled = True
+                SHARED_LIVE_BACKDROP.begin_drag()
+                ok1 = SHARED_LIVE_BACKDROP.atomic_render_and_move(
+                    w.popup,
+                    old_rect[0] + 20,
+                    old_rect[1] + 15,
+                    shell_rect=w.popup.shell_rect(),
+                    radius=w.theme.panel_radius,
+                )
+                self.assertTrue(ok1)
+                self.assertIn(id(w.popup), SHARED_LIVE_BACKDROP._drag_layers)
+                first_layers = SHARED_LIVE_BACKDROP._drag_layers[id(w.popup)]
+                ok2 = SHARED_LIVE_BACKDROP.atomic_render_and_move(
+                    w.popup,
+                    old_rect[0] + 45,
+                    old_rect[1] + 30,
+                    shell_rect=w.popup.shell_rect(),
+                    radius=w.theme.panel_radius,
+                )
+                self.assertTrue(ok2)
+                second_layers = SHARED_LIVE_BACKDROP._drag_layers[id(w.popup)]
+                self.assertIs(first_layers[0], second_layers[0])
+                self.assertIs(first_layers[1], second_layers[1])
+                SHARED_LIVE_BACKDROP.end_drag()
+                self.assertEqual(len(SHARED_LIVE_BACKDROP._drag_layers), 0)
+        finally:
+            SHARED_LIVE_BACKDROP.unregister(w.popup)
+            SHARED_LIVE_BACKDROP.shutdown()
+            w.close()
+
     def test_merged_capture_uses_single_bitblt_for_two_widgets(self):
         import time
         from unittest.mock import patch

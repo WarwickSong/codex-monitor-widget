@@ -407,6 +407,12 @@ def fast_blur_bgra_image(
     return out, lum
 
 
+def clear_glass_scrim_alpha(avg_lum: float) -> int:
+    """根据背景亮度计算透明玻璃暗色遮罩透明度（亮背景自动加深）。"""
+    alpha = int(round(78 + max(0.0, avg_lum - 85.0) * 0.48))
+    return max(78, min(158, alpha))
+
+
 def _local_luminance(lum_img: QImage, x0: int, y0: int, w: int, h: int, vx: int, vy: int, vw: int, vh: int) -> float:
     lw, lh = lum_img.width(), lum_img.height()
     if lw <= 0 or lh <= 0 or vw <= 0 or vh <= 0:
@@ -460,6 +466,8 @@ class LiveBackdropManager(QObject):
         self._smooth_drag_lum: Dict[int, float] = {}
         self._paint_override: Dict[int, Tuple[int, int, int, int]] = {}
         self._drag_surfaces: Dict[int, LayeredDragSurface] = {}
+        self._bake_mode: Dict[int, str] = {}
+        self._drag_layers: Dict[int, Tuple[QImage, QImage, QPainterPath, int, int, float]] = {}
         self._dragging = False
         self._last_fg_sig: Optional[Tuple[int, int, int, int, int]] = None
         self._last_capture_at = 0.0
@@ -475,11 +483,60 @@ class LiveBackdropManager(QObject):
     def is_dragging(self) -> bool:
         return self._dragging
 
+    def bake_mode(self, widget: QWidget) -> Optional[str]:
+        return self._bake_mode.get(id(widget))
+
+    def invalidate_drag_overlays(self) -> None:
+        self._drag_layers.clear()
+
     def _release_drag_surfaces(self) -> None:
         for surf in self._drag_surfaces.values():
             surf.release()
         self._drag_surfaces.clear()
         self._paint_override.clear()
+        self._drag_layers.clear()
+        self._bake_mode.clear()
+
+    def _get_or_bake_drag_layers(
+        self,
+        widget: QWidget,
+        rw: int,
+        rh: int,
+        dpr: float,
+        shell_rect: QRectF,
+        radius: float,
+    ) -> Tuple[QImage, QImage, QPainterPath]:
+        wid = id(widget)
+        cached = self._drag_layers.get(wid)
+        if cached is not None and cached[3] == rw and cached[4] == rh and abs(cached[5] - dpr) < 1e-3:
+            return cached[0], cached[1], cached[2]
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(shell_rect, radius, radius)
+
+        shadow_img = QImage(rw, rh, QImage.Format_ARGB32_Premultiplied)
+        shadow_img.setDevicePixelRatio(dpr)
+        shadow_img.fill(Qt.transparent)
+
+        fg_img = QImage(rw, rh, QImage.Format_ARGB32_Premultiplied)
+        fg_img.setDevicePixelRatio(dpr)
+        fg_img.fill(Qt.transparent)
+
+        try:
+            self._bake_mode[wid] = "shadow"
+            widget.render(shadow_img, QPoint(0, 0), QRegion(), QWidget.RenderFlag.DrawWindowBackground)
+            self._bake_mode[wid] = "overlay"
+            widget.render(
+                fg_img,
+                QPoint(0, 0),
+                QRegion(),
+                QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren,
+            )
+        finally:
+            self._bake_mode.pop(wid, None)
+
+        self._drag_layers[wid] = (shadow_img, fg_img, clip_path, rw, rh, dpr)
+        return shadow_img, fg_img, clip_path
 
     def begin_drag(self) -> None:
         """拖动开始时拍一次整屏模糊快照并放大至 1:1 物理分辨率，拖动过程中零 BitBlt。"""
@@ -508,15 +565,26 @@ class LiveBackdropManager(QObject):
         self._last_union_sig = None
         self.request_refresh()
 
-    def atomic_render_and_move(self, widget: QWidget, phys_x: int, phys_y: int) -> bool:
-        """把新坐标对应的整窗画面离屏绘制，再单次 UpdateLayeredWindow 原子提交位置+像素。"""
+    def atomic_render_and_move(
+        self,
+        widget: QWidget,
+        phys_x: int,
+        phys_y: int,
+        shell_rect: Optional[QRectF] = None,
+        radius: float = 0.0,
+    ) -> bool:
+        """把新坐标对应的整窗画面离屏绘制，再单次 UpdateLayeredWindow 原子提交位置+像素。
+
+        传入 shell_rect 时，阴影与前景（玻璃高光/边框 + 全部文字图标）只在拖动首帧烘焙一次，
+        后续每帧只做 3 次纯位图合成，可将展开态拖动帧耗时压到 ~1 ms。
+        """
         if not (self._enabled and self._dragging):
             return False
         try:
             hwnd = int(widget.winId())
             if not hwnd:
                 return False
-            dpr = float(widget.devicePixelRatioF())
+            dpr = float(widget.devicePixelRatioF()) or 1.0
             rect = get_window_phys_rect(hwnd)
             if rect is not None:
                 rw, rh = rect[2], rect[3]
@@ -532,13 +600,34 @@ class LiveBackdropManager(QObject):
                 if not surf.valid:
                     return False
                 self._drag_surfaces[wid] = surf
-            self._paint_override[wid] = (int(phys_x), int(phys_y), rw, rh)
-            try:
-                surf.qimg.fill(Qt.transparent)
-                flags = QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren
-                widget.render(surf.qimg, QPoint(0, 0), QRegion(), flags)
-            finally:
-                self._paint_override.pop(wid, None)
+
+            if shell_rect is not None and self._drag_snapshot is not None:
+                shadow_img, fg_img, clip_path = self._get_or_bake_drag_layers(
+                    widget, rw, rh, dpr, shell_rect, radius
+                )
+                self._paint_override[wid] = (int(phys_x), int(phys_y), rw, rh)
+                try:
+                    surf.qimg.fill(Qt.transparent)
+                    p = QPainter(surf.qimg)
+                    p.setRenderHint(QPainter.Antialiasing, True)
+                    p.drawImage(0, 0, shadow_img)
+                    avg_lum = self.paint_for_widget(p, widget, clip_path)
+                    if avg_lum is None:
+                        p.fillPath(clip_path, QColor(20, 22, 32, 200))
+                    else:
+                        p.fillPath(clip_path, QColor(14, 14, 24, clear_glass_scrim_alpha(avg_lum)))
+                    p.drawImage(0, 0, fg_img)
+                    p.end()
+                finally:
+                    self._paint_override.pop(wid, None)
+            else:
+                self._paint_override[wid] = (int(phys_x), int(phys_y), rw, rh)
+                try:
+                    surf.qimg.fill(Qt.transparent)
+                    flags = QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren
+                    widget.render(surf.qimg, QPoint(0, 0), QRegion(), flags)
+                finally:
+                    self._paint_override.pop(wid, None)
             return surf.commit(hwnd, phys_x, phys_y, opacity=float(widget.windowOpacity()))
         except Exception:
             return False

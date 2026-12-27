@@ -1607,6 +1607,8 @@ class QuotaWidget(QWidget):
     def toggle_row(self, pool_id: str) -> None:
         self.open_pool_id = None if self.open_pool_id == pool_id else pool_id
         self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
+        if self._use_live_backdrop and SHARED_LIVE_BACKDROP.is_dragging:
+            SHARED_LIVE_BACKDROP.invalidate_drag_overlays()
         if self._expanded:
             self._place_popup()
 
@@ -1824,13 +1826,21 @@ class QuotaWidget(QWidget):
                     nx, ny = self._clamp_phys_pos(ox + (cpos[0] - pcx), oy + (cpos[1] - pcy), ow, oh)
                     if (nx, ny) == self._last_drag_phys:
                         return
-                    if SHARED_LIVE_BACKDROP.atomic_render_and_move(self, nx, ny):
+                    if SHARED_LIVE_BACKDROP.atomic_render_and_move(
+                        self, nx, ny, shell_rect=self._pill_shell_rect(), radius=self.theme.pill_radius
+                    ):
                         self._last_drag_phys = (nx, ny)
                         self._atomic_drag_active = True
                         if self._expanded and self.popup.isVisible():
                             ppos = self._place_popup_phys(nx, ny, ow, oh)
                             if ppos is not None:
-                                SHARED_LIVE_BACKDROP.atomic_render_and_move(self.popup, ppos[0], ppos[1])
+                                SHARED_LIVE_BACKDROP.atomic_render_and_move(
+                                    self.popup,
+                                    ppos[0],
+                                    ppos[1],
+                                    shell_rect=self.popup.shell_rect(),
+                                    radius=self.theme.panel_radius,
+                                )
                         return
             self.move(self._clamp_pos(origin + delta))
             self.update()
@@ -1932,6 +1942,8 @@ class QuotaWidget(QWidget):
         self.content.update()
         self.update()
         self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
+        if self._use_live_backdrop and SHARED_LIVE_BACKDROP.is_dragging:
+            SHARED_LIVE_BACKDROP.invalidate_drag_overlays()
         if self._expanded:
             self._place_popup()
         self._sync_live_backdrop(refresh=False)

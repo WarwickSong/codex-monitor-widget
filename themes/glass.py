@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen,
 from PySide6.QtWidgets import QWidget
 
 from themes.base import Theme
-from themes.live_backdrop import SHARED_LIVE_BACKDROP
+from themes.live_backdrop import SHARED_LIVE_BACKDROP, clear_glass_scrim_alpha
 from themes.wallpaper import SHARED_WALLPAPER_CACHE
 
 
@@ -135,19 +135,24 @@ class ClearGlassTheme(Theme):
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
 
-        _paint_soft_shadow(painter, rect, radius, max_alpha=24)
+        bake_mode = SHARED_LIVE_BACKDROP.bake_mode(widget)
+        if bake_mode == "shadow":
+            _paint_soft_shadow(painter, rect, radius, max_alpha=24)
+            painter.restore()
+            return
 
-        # 优先使用实时背后窗口穿透模糊；首帧未就绪或锁屏时回退到壁纸模糊/半透明深色玻璃
-        avg_lum = SHARED_LIVE_BACKDROP.paint_for_widget(painter, widget, path)
-        if avg_lum is None:
-            avg_lum = SHARED_WALLPAPER_CACHE.paint_blurred_backdrop(painter, widget, rect, path)
-        if avg_lum is None:
-            painter.fillPath(path, QColor(20, 22, 32, 200))
-        else:
-            # 亮背景自动加深遮罩以保证白字清晰
-            scrim_alpha = int(round(78 + max(0.0, avg_lum - 85.0) * 0.48))
-            scrim_alpha = max(78, min(158, scrim_alpha))
-            painter.fillPath(path, QColor(14, 14, 24, scrim_alpha))
+        if bake_mode != "overlay":
+            _paint_soft_shadow(painter, rect, radius, max_alpha=24)
+
+            # 优先使用实时背后窗口穿透模糊；首帧未就绪或锁屏时回退到壁纸模糊/半透明深色玻璃
+            avg_lum = SHARED_LIVE_BACKDROP.paint_for_widget(painter, widget, path)
+            if avg_lum is None:
+                avg_lum = SHARED_WALLPAPER_CACHE.paint_blurred_backdrop(painter, widget, rect, path)
+            if avg_lum is None:
+                painter.fillPath(path, QColor(20, 22, 32, 200))
+            else:
+                # 亮背景自动加深遮罩以保证白字清晰
+                painter.fillPath(path, QColor(14, 14, 24, clear_glass_scrim_alpha(avg_lum)))
 
         # 顶→底玻璃光泽
         sheen = QLinearGradient(rect.topLeft(), rect.bottomLeft())
