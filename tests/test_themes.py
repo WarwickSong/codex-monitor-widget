@@ -223,15 +223,19 @@ class TestLiveBackdrop(unittest.TestCase):
                     p.end()
 
                 with patch("themes.live_backdrop.get_window_phys_rect", return_value=(260, 40, 120, 80)):
-                    p = QPainter(canvas)
-                    lum_right = mgr.paint_for_widget(p, w, path)
-                    p.end()
+                    lum_steps = []
+                    for _ in range(12):
+                        p = QPainter(canvas)
+                        lum_steps.append(mgr.paint_for_widget(p, w, path))
+                        p.end()
 
                 self.assertEqual(calls["n"], 1)
                 self.assertIsNotNone(lum_left)
-                self.assertIsNotNone(lum_right)
                 self.assertLess(lum_left, 80.0)
-                self.assertGreater(lum_right, 180.0)
+                # 亮暗切换时应平滑过渡，不应一帧硬跳
+                self.assertLess(lum_left, lum_steps[0])
+                self.assertLess(lum_steps[0], lum_steps[1])
+                self.assertGreater(lum_steps[-1], 180.0)
                 mgr.end_drag()
                 self.assertFalse(mgr.is_dragging)
         finally:

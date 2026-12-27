@@ -283,6 +283,7 @@ class LiveBackdropManager(QObject):
         self._lock = threading.Lock()
         self._frames: Dict[int, Tuple[QPixmap, float]] = {}
         self._drag_snapshot: Optional[Tuple[QPixmap, QImage, int, int, int, int, int]] = None
+        self._smooth_drag_lum: Dict[int, float] = {}
         self._dragging = False
         self._last_fg_sig: Optional[Tuple[int, int, int, int, int]] = None
         self._last_capture_at = 0.0
@@ -311,15 +312,27 @@ class LiveBackdropManager(QObject):
             return
         raw = QImage(buf, vw, vh, vw * 4, QImage.Format_RGB32)
         blurred = _pyramid_blur_image(raw, vw, vh)
-        lum_img = blurred.scaled(64, 40, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        lum_img = blurred.scaled(128, 80, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         padded = _pad_small(blurred, DRAG_PAD_PX)
+        self._smooth_drag_lum.clear()
         self._drag_snapshot = (QPixmap.fromImage(padded), lum_img, vx, vy, vw, vh, DRAG_PAD_PX)
 
     def end_drag(self) -> None:
         """结束拖动：保留快照直至下一帧实时画面到达，避免松手闪黑。"""
         self._dragging = False
+        self._smooth_drag_lum.clear()
         self._last_union_sig = None
         self.request_refresh()
+
+    def invalidate_cache(self) -> None:
+        """清空帧与窗口句柄缓存（例如睡眠唤醒重建原生 HWND 后调用）。"""
+        self._frames.clear()
+        self._affinity.clear()
+        self._drag_snapshot = None
+        self._smooth_drag_lum.clear()
+        self._last_capture_at = 0.0
+        with self._lock:
+            self._last_union_sig = None
 
     def register(self, widget: QWidget) -> None:
         wid = id(widget)
@@ -331,6 +344,7 @@ class LiveBackdropManager(QObject):
         self._widgets.pop(wid, None)
         self._frames.pop(wid, None)
         self._affinity.pop(wid, None)
+        self._smooth_drag_lum.pop(wid, None)
         with self._lock:
             self._targets.pop(wid, None)
             self._last_union_sig = None
@@ -369,6 +383,7 @@ class LiveBackdropManager(QObject):
         if not enabled:
             self._dragging = False
             self._drag_snapshot = None
+            self._smooth_drag_lum.clear()
             self._frames.clear()
             self._last_capture_at = 0.0
             self._last_fg_sig = None
@@ -412,6 +427,7 @@ class LiveBackdropManager(QObject):
                 set_exclude_from_capture(w, False)
         self._dragging = False
         self._drag_snapshot = None
+        self._smooth_drag_lum.clear()
         self._frames.clear()
         self._affinity.clear()
         self._last_capture_at = 0.0
@@ -457,7 +473,12 @@ class LiveBackdropManager(QObject):
                     src,
                 )
                 painter.restore()
-                return _local_luminance(lum_img, rx, ry, rw, rh, vx, vy, vw, vh)
+                lum = _local_luminance(lum_img, rx, ry, rw, rh, vx, vy, vw, vh)
+                wid = id(widget)
+                prev = self._smooth_drag_lum.get(wid)
+                lum = lum if prev is None else (prev * 0.72 + lum * 0.28)
+                self._smooth_drag_lum[wid] = lum
+                return lum
 
         entry = self._frames.get(id(widget))
         if entry is None:

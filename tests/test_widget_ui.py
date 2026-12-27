@@ -157,6 +157,30 @@ class TestWidgetUI(unittest.TestCase):
             _APP.processEvents()
             self.assertFalse(self.w.popup.grab().isNull())
 
+    def test_dpi_mismatch_detection_and_recovery_recreates_handle(self):
+        from unittest.mock import patch
+        from widget import _win_dpi_mismatch
+
+        self.w.show()
+        _APP.processEvents()
+        old_hwnd = int(self.w.winId())
+        lw, lh = self.w.width(), self.w.height()
+
+        with patch("widget.ctypes.windll.user32.GetDpiForWindow", return_value=144), \
+             patch("widget.get_window_phys_rect", return_value=(0, 0, lw, lh)):
+            self.assertTrue(_win_dpi_mismatch(self.w))
+
+        with patch("widget.ctypes.windll.user32.GetDpiForWindow", return_value=144), \
+             patch("widget.get_window_phys_rect", return_value=(0, 0, round(lw * 1.5), round(lh * 1.5))), \
+             patch.object(self.w, "devicePixelRatioF", return_value=1.5):
+            self.assertFalse(_win_dpi_mismatch(self.w))
+
+        recovered = self.w._recover_dpi_scale(force=True)
+        _APP.processEvents()
+        self.assertTrue(recovered)
+        self.assertTrue(self.w.isVisible())
+        self.assertNotEqual(int(self.w.winId()), old_hwnd)
+
 
 if __name__ == "__main__":
     unittest.main()

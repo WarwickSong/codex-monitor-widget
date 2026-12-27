@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wt
 import statistics
 import time
 from pathlib import Path
@@ -55,12 +56,52 @@ from themes.icons import (
     draw_model_icon,
     draw_warning_icon,
 )
-from themes.live_backdrop import SHARED_LIVE_BACKDROP
+from themes.live_backdrop import SHARED_LIVE_BACKDROP, get_window_phys_rect
 from tokens import fmt_tok
 from usage import UsageSnapshot
 from viewmodel import PoolTelemetry, PoolView, QuotaStore, WidgetViewModel, build_trend_series
 
 APP_ICON = Path(__file__).resolve().parent / "assets" / "icon.ico"
+
+_WM_DISPLAYCHANGE = 0x007E
+_WM_POWERBROADCAST = 0x0218
+_WM_DPICHANGED = 0x02E0
+_PBT_RESUME_EVENTS = (0x0007, 0x0012)
+
+
+class _WinMSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wt.HWND),
+        ("message", wt.UINT),
+        ("wParam", wt.WPARAM),
+        ("lParam", wt.LPARAM),
+        ("time", wt.DWORD),
+        ("pt", wt.POINT),
+    ]
+
+
+def _win_dpi_mismatch(widget: QWidget) -> bool:
+    """检测窗口逻辑缩放与 Win32 实际 DPI/物理像素尺寸是否失配（睡眠唤醒后常见于 Qt6 Tool 窗）。"""
+    try:
+        if not widget.isVisible() or widget.width() <= 2 or widget.height() <= 2:
+            return False
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        dpi = int(ctypes.windll.user32.GetDpiForWindow(ctypes.c_void_p(hwnd)))
+        if dpi <= 0:
+            return False
+        expected_scale = dpi / 96.0
+        rect = get_window_phys_rect(hwnd)
+        if rect is None:
+            return False
+        phys_w, phys_h = rect[2], rect[3]
+        dpr = widget.devicePixelRatioF()
+        exp_w = widget.width() * expected_scale
+        exp_h = widget.height() * expected_scale
+        return abs(dpr - expected_scale) > 0.05 or abs(phys_w - exp_w) > 8.0 or abs(phys_h - exp_h) > 8.0
+    except Exception:
+        return False
 
 
 def _fmt_days(val: Optional[float]) -> str:
@@ -1076,7 +1117,6 @@ class PanelPopup(QWidget):
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
         if getattr(self._owner, "_use_live_backdrop", False) and SHARED_LIVE_BACKDROP.is_dragging:
-            self.update()
             return
         self._owner._sync_live_backdrop(refresh=True)
 
@@ -1285,6 +1325,20 @@ class QuotaWidget(QWidget):
         self._collapse_timer.setInterval(260)
         self._collapse_timer.timeout.connect(self._try_collapse)
 
+        self._recovering_dpi = False
+        self._watched_screens: set[int] = set()
+        self._dpi_sync_timer = QTimer(self)
+        self._dpi_sync_timer.setSingleShot(True)
+        self._dpi_sync_timer.setInterval(700)
+        self._dpi_sync_timer.timeout.connect(self._on_display_resync)
+        app = QApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(self._schedule_display_resync)
+            app.screenRemoved.connect(self._schedule_display_resync)
+            app.primaryScreenChanged.connect(self._schedule_display_resync)
+            for scr in app.screens():
+                self._watch_screen(scr)
+
         self._build_ui()
         if self._use_live_backdrop:
             SHARED_LIVE_BACKDROP.register(self)
@@ -1307,6 +1361,71 @@ class QuotaWidget(QWidget):
         self._restore_pos()
         self._reload_raw_trend()
         self._apply_state()
+
+    def _watch_screen(self, screen) -> None:
+        if screen is None or id(screen) in self._watched_screens:
+            return
+        self._watched_screens.add(id(screen))
+        screen.logicalDotsPerInchChanged.connect(self._schedule_display_resync)
+        screen.geometryChanged.connect(self._schedule_display_resync)
+
+    def _schedule_display_resync(self, arg=None) -> None:
+        if arg is not None and hasattr(arg, "logicalDotsPerInchChanged"):
+            self._watch_screen(arg)
+        timer = getattr(self, "_dpi_sync_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def nativeEvent(self, eventType, message):
+        try:
+            if eventType == b"windows_generic_MSG" and message:
+                msg = ctypes.cast(int(message), ctypes.POINTER(_WinMSG)).contents
+                if msg.message in (_WM_DPICHANGED, _WM_DISPLAYCHANGE) or (
+                    msg.message == _WM_POWERBROADCAST and msg.wParam in _PBT_RESUME_EVENTS
+                ):
+                    self._schedule_display_resync()
+        except Exception:
+            pass
+        return super().nativeEvent(eventType, message)
+
+    def _recover_dpi_scale(self, force: bool = False) -> bool:
+        if getattr(self, "_recovering_dpi", False):
+            return False
+        if not force:
+            mismatched = (self.isVisible() and _win_dpi_mismatch(self)) or (
+                self.popup.isVisible() and _win_dpi_mismatch(self.popup)
+            )
+            if not mismatched:
+                self.move(self._clamp_pos(self.pos()))
+                return False
+        self._recovering_dpi = True
+        try:
+            saved_pos = self.pos()
+            was_visible = self.isVisible()
+            was_expanded = self._expanded
+            self.popup.hide()
+            self.hide()
+            for win in (self.popup, self):
+                wh = win.windowHandle()
+                if wh is not None:
+                    wh.destroy()
+            if self._use_live_backdrop:
+                SHARED_LIVE_BACKDROP.invalidate_cache()
+            if was_visible:
+                self.show()
+                self._apply_pin()
+            self._resize_pill(anchor_right=False, force=True)
+            self.move(self._clamp_pos(saved_pos))
+            self.popup.sync_view_model(self.view_model, self.theme, self.open_pool_id, raw_trend=self._raw_trend)
+            self._sync_live_backdrop(refresh=True)
+            if was_expanded and was_visible:
+                self._expand()
+            return True
+        finally:
+            self._recovering_dpi = False
+
+    def _on_display_resync(self) -> None:
+        self._recover_dpi_scale(force=False)
 
     def _sync_live_backdrop(self, refresh: bool = False) -> None:
         if not getattr(self, "_use_live_backdrop", False):
@@ -1364,7 +1483,7 @@ class QuotaWidget(QWidget):
         pad = float(self.theme.shadow_pad)
         return QRectF(pad, pad, max(1.0, self.width() - 2.0 * pad), float(self.theme.pill_height))
 
-    def _resize_pill(self, anchor_right: bool = True) -> None:
+    def _resize_pill(self, anchor_right: bool = True, force: bool = False) -> None:
         self._sync_pill_margins()
         m = self._lay.contentsMargins()
         cw = self.content.ideal_width()
@@ -1372,7 +1491,7 @@ class QuotaWidget(QWidget):
         pin_w = (self.pin.width() + self._lay.spacing()) if self.pin.isVisible() else 0
         new_w = m.left() + cw + pin_w + m.right()
         new_h = self.theme.pill_height + 2 * self.theme.shadow_pad
-        if self.width() == new_w and self.height() == new_h:
+        if not force and self.width() == new_w and self.height() == new_h:
             return
         old_right = self.x() + self.width()
         screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
@@ -1513,11 +1632,12 @@ class QuotaWidget(QWidget):
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
         self._sync_live_backdrop(refresh=False)
+        if self.isVisible() and _win_dpi_mismatch(self):
+            self._recover_dpi_scale(force=True)
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
         if getattr(self, "_use_live_backdrop", False) and SHARED_LIVE_BACKDROP.is_dragging:
-            self.update()
             return
         self._sync_live_backdrop(refresh=True)
 
@@ -1560,6 +1680,8 @@ class QuotaWidget(QWidget):
 
     # ---- 展开 / 收起 ----
     def enterEvent(self, event) -> None:
+        if self.isVisible() and _win_dpi_mismatch(self):
+            self._recover_dpi_scale(force=True)
         if self.pin.isHidden():
             self.pin.show()
             self._resize_pill(anchor_right=True)
@@ -1604,6 +1726,8 @@ class QuotaWidget(QWidget):
         if not self._expanded:
             self.popup.hide()
             self._sync_live_backdrop(refresh=False)
+        if self.isVisible() and _win_dpi_mismatch(self):
+            self._recover_dpi_scale(force=True)
 
     def _place_popup(self) -> None:
         self.popup._refit_height()
@@ -1646,10 +1770,16 @@ class QuotaWidget(QWidget):
             if not self._dragging and self._use_live_backdrop and self.theme.is_clear_glass:
                 SHARED_LIVE_BACKDROP.begin_drag()
             self._dragging = True
+            clear_live = self._use_live_backdrop and self.theme.is_clear_glass
             self.move(self._clamp_pos(origin + delta))
-            self.update()
+            if clear_live:
+                self.repaint()
+            else:
+                self.update()
             if self._expanded:
                 self._place_popup()
+                if clear_live:
+                    self.popup.repaint()
 
     def mouseReleaseEvent(self, e) -> None:
         was_dragging = self._dragging
@@ -1739,3 +1869,5 @@ class QuotaWidget(QWidget):
         if self._expanded:
             self._place_popup()
         self._sync_live_backdrop(refresh=False)
+        if self.isVisible() and _win_dpi_mismatch(self):
+            self._recover_dpi_scale(force=True)
