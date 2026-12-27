@@ -181,6 +181,29 @@ class TestWidgetUI(unittest.TestCase):
         self.assertTrue(self.w.isVisible())
         self.assertNotEqual(int(self.w.winId()), old_hwnd)
 
+    def test_popup_offscreen_render_has_no_graphics_effect_drift(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QImage, QRegion
+        from PySide6.QtWidgets import QWidget
+
+        self._populate_burst()
+        self.w.set_theme("clear_glass")
+        self.w._expand()
+        _APP.processEvents()
+        self.assertIsNone(self.w.popup._rows_container.graphicsEffect())
+        self.assertIsNone(self.w.popup.trend_card.graphicsEffect())
+        dpr = float(self.w.popup.devicePixelRatioF()) or 1.0
+        rw = round(self.w.popup.width() * dpr)
+        rh = round(self.w.popup.height() * dpr)
+        img = QImage(rw, rh, QImage.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(0)
+        flags = QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren
+        self.w.popup.render(img, QPoint(0, 0), QRegion(), flags)
+        self.assertFalse(img.isNull())
+        self.assertEqual(img.pixelColor(1, 1).alpha(), 0)
+        self.assertGreater(img.pixelColor(rw // 2, rh // 2).alpha(), 150)
+
 
 if __name__ == "__main__":
     unittest.main()

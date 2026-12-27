@@ -33,7 +33,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -365,6 +364,8 @@ class MultiPoolTrendWidget(QWidget):
     def paintEvent(self, event) -> None:
         th = self._owner.theme
         p = QPainter(self)
+        if self._owner.view_model.is_stale:
+            p.setOpacity(0.55)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         w = float(self.width())
@@ -529,6 +530,8 @@ class PoolSummaryCanvas(QWidget):
         if pv is None:
             return
         p = QPainter(self)
+        if self._owner.global_stale:
+            p.setOpacity(0.55)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         w = float(self.width())
@@ -633,6 +636,8 @@ class InstrumentSubCanvas(QWidget):
         if pv is None or pv.status == "unavail":
             return
         p = QPainter(self)
+        if self._owner.global_stale:
+            p.setOpacity(0.55)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         w = float(self.width())
@@ -870,6 +875,8 @@ class PoolRowWidget(QWidget):
         if self.pool is None:
             return
         p = QPainter(self)
+        if self.global_stale:
+            p.setOpacity(0.55)
         alert = (not self.global_stale) and self.pool.status in ("burst", "fast")
         self.theme.paint_row_bg(p, QRectF(0.0, 0.0, float(self.width()), float(self.height())),
                                 alert=alert, hovered=self._hovered, expanded=self.expanded)
@@ -1008,15 +1015,9 @@ class PanelPopup(QWidget):
         self._rows_lay = QVBoxLayout(self._rows_container)
         self._rows_lay.setContentsMargins(0, 0, 0, 0)
         self._rows_lay.setSpacing(3)
-        self._rows_opacity = QGraphicsOpacityEffect(self._rows_container)
-        self._rows_opacity.setOpacity(1.0)
-        self._rows_container.setGraphicsEffect(self._rows_opacity)
         self._outer.addWidget(self._rows_container)
 
         self.trend_card = MultiPoolTrendWidget(owner)
-        self._trend_opacity = QGraphicsOpacityEffect(self.trend_card)
-        self._trend_opacity.setOpacity(1.0)
-        self.trend_card.setGraphicsEffect(self._trend_opacity)
         self._outer.addWidget(self.trend_card)
 
         self._footer = QWidget()
@@ -1069,9 +1070,6 @@ class PanelPopup(QWidget):
         raw_trend: Optional[Dict[str, List[Tuple[float, float]]]] = None,
     ) -> None:
         self.apply_theme(theme)
-        content_alpha = 0.55 if vm.is_stale else 1.0
-        self._rows_opacity.setOpacity(content_alpha)
-        self._trend_opacity.setOpacity(content_alpha)
 
         seen_ids = set()
         for pv in vm.pools:

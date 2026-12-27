@@ -693,11 +693,9 @@ class LiveBackdropManager(QObject):
                 painter.save()
                 painter.setClipPath(clip_path)
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                painter.drawImage(
-                    QRectF(0.0, 0.0, float(widget.width()), float(widget.height())),
-                    drag_img,
-                    src,
-                )
+                dpr = float(widget.devicePixelRatioF()) or 1.0
+                dst = QRectF(0.0, 0.0, rw / dpr, rh / dpr)
+                painter.drawImage(dst, drag_img, src)
                 painter.restore()
                 lum = _local_luminance(lum_img, rx, ry, rw, rh, vx, vy, vw, vh)
                 prev = self._smooth_drag_lum.get(wid)
