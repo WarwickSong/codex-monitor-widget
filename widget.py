@@ -56,7 +56,12 @@ from themes.icons import (
     draw_model_icon,
     draw_warning_icon,
 )
-from themes.live_backdrop import SHARED_LIVE_BACKDROP, get_window_phys_rect
+from themes.live_backdrop import (
+    SHARED_LIVE_BACKDROP,
+    get_cursor_phys_pos,
+    get_monitor_work_phys_rect,
+    get_window_phys_rect,
+)
 from tokens import fmt_tok
 from usage import UsageSnapshot
 from viewmodel import PoolTelemetry, PoolView, QuotaStore, WidgetViewModel, build_trend_series
@@ -1311,6 +1316,9 @@ class QuotaWidget(QWidget):
         self._expanded = False
         self._menu_open = False
         self._press_pos = None
+        self._drag_phys_origin: Optional[Tuple[int, int, int, int, int, int]] = None
+        self._last_drag_phys: Optional[Tuple[int, int]] = None
+        self._atomic_drag_active = False
         self._dragging = False
         self.refresh_callback = None
 
@@ -1756,10 +1764,50 @@ class QuotaWidget(QWidget):
         self.popup.move(vx - pad, vy - pad)
 
     # ---- 拖动 / 点击 / 右键菜单 ----
+    def _clamp_phys_pos(self, px: int, py: int, pw: int, ph: int) -> Tuple[int, int]:
+        ml, mt, mr, mb = get_monitor_work_phys_rect(px + pw // 2, py + ph // 2)
+        pad_phys = int(round(self.theme.shadow_pad * self.devicePixelRatioF()))
+        x = min(max(px, ml - pad_phys), max(ml - pad_phys, mr - pw + pad_phys))
+        y = min(max(py, mt - pad_phys), max(mt - pad_phys, mb - ph + pad_phys))
+        return int(x), int(y)
+
+    def _place_popup_phys(self, bar_x: int, bar_y: int, bar_w: int, bar_h: int) -> Optional[Tuple[int, int]]:
+        pop_rect = get_window_phys_rect(int(self.popup.winId()))
+        if pop_rect is None:
+            return None
+        pop_w, pop_h = pop_rect[2], pop_rect[3]
+        dpr = float(self.devicePixelRatioF())
+        pad_phys = int(round(self.theme.shadow_pad * dpr))
+        gap_phys = int(round(6 * dpr))
+        pw_vis = pop_w - 2 * pad_phys
+        ph_vis = pop_h - 2 * pad_phys
+        bar_l = bar_x + pad_phys
+        bar_r = bar_x + bar_w - pad_phys
+        bar_t = bar_y + pad_phys
+        bar_b = bar_y + bar_h - pad_phys
+        ml, mt, mr, mb = get_monitor_work_phys_rect(bar_x + bar_w // 2, bar_y + bar_h // 2)
+        vx = bar_l
+        if vx + pw_vis > mr:
+            vx = bar_r - pw_vis
+        vx = max(ml, min(vx, mr - pw_vis))
+        vy = bar_b + gap_phys
+        if vy + ph_vis > mb:
+            vy = bar_t - ph_vis - gap_phys
+        vy = max(mt, min(vy, mb - ph_vis))
+        return int(vx - pad_phys), int(vy - pad_phys)
+
     def mousePressEvent(self, e) -> None:
         if e.button() == Qt.LeftButton:
             self._press_pos = (e.globalPosition().toPoint(), self.pos())
             self._dragging = False
+            self._atomic_drag_active = False
+            self._last_drag_phys = None
+            cpos = get_cursor_phys_pos()
+            wrect = get_window_phys_rect(int(self.winId()))
+            if cpos is not None and wrect is not None:
+                self._drag_phys_origin = (cpos[0], cpos[1], wrect[0], wrect[1], wrect[2], wrect[3])
+            else:
+                self._drag_phys_origin = None
 
     def mouseMoveEvent(self, e) -> None:
         if self._press_pos is None:
@@ -1767,26 +1815,46 @@ class QuotaWidget(QWidget):
         gpos, origin = self._press_pos
         delta = e.globalPosition().toPoint() - gpos
         if self._dragging or delta.manhattanLength() > 4:
-            if not self._dragging and self._use_live_backdrop and self.theme.is_clear_glass:
+            clear_live = self._use_live_backdrop and self.theme.is_clear_glass
+            if not self._dragging and clear_live:
                 SHARED_LIVE_BACKDROP.begin_drag()
             self._dragging = True
-            clear_live = self._use_live_backdrop and self.theme.is_clear_glass
+            if clear_live and self._drag_phys_origin is not None:
+                cpos = get_cursor_phys_pos()
+                if cpos is not None:
+                    pcx, pcy, ox, oy, ow, oh = self._drag_phys_origin
+                    nx, ny = self._clamp_phys_pos(ox + (cpos[0] - pcx), oy + (cpos[1] - pcy), ow, oh)
+                    if (nx, ny) == self._last_drag_phys:
+                        return
+                    if SHARED_LIVE_BACKDROP.atomic_render_and_move(self, nx, ny):
+                        self._last_drag_phys = (nx, ny)
+                        self._atomic_drag_active = True
+                        if self._expanded and self.popup.isVisible():
+                            ppos = self._place_popup_phys(nx, ny, ow, oh)
+                            if ppos is not None:
+                                SHARED_LIVE_BACKDROP.atomic_render_and_move(self.popup, ppos[0], ppos[1])
+                        return
             self.move(self._clamp_pos(origin + delta))
-            if clear_live:
-                self.repaint()
-            else:
-                self.update()
+            self.update()
             if self._expanded:
                 self._place_popup()
-                if clear_live:
-                    self.popup.repaint()
 
     def mouseReleaseEvent(self, e) -> None:
         was_dragging = self._dragging
+        was_atomic = self._atomic_drag_active
+        press_pos = self._press_pos
         if e.button() == Qt.LeftButton and not was_dragging:
             QDesktopServices.openUrl(QUrl(USAGE_PAGE))
         self._press_pos = None
+        self._drag_phys_origin = None
+        self._last_drag_phys = None
         self._dragging = False
+        self._atomic_drag_active = False
+        if was_atomic and press_pos is not None:
+            final_pos = self._clamp_pos(press_pos[1] + (e.globalPosition().toPoint() - press_pos[0]))
+            self.move(final_pos)
+            if self._expanded:
+                self._place_popup()
         if was_dragging and self._use_live_backdrop and self.theme.is_clear_glass:
             SHARED_LIVE_BACKDROP.end_drag()
 

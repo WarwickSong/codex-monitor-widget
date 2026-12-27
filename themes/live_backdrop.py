@@ -19,13 +19,17 @@ import time
 import weakref
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QObject, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPixmap, QRegion
 from PySide6.QtWidgets import QWidget
 
 WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 SRCCOPY = 0x00CC0020
+ULW_ALPHA = 0x00000002
+AC_SRC_OVER = 0x00
+AC_SRC_ALPHA = 0x01
+MONITOR_DEFAULTTONEAREST = 0x00000002
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -35,9 +39,27 @@ SM_CYVIRTUALSCREEN = 79
 BLUR_DOWNSCALE = 6.0
 BLUR_MIDSCALE = 14.0
 BLEED_PHYS = 24
-DRAG_PAD_PX = 8
+DRAG_PAD_PX = 32
 IDLE_POLL_COLLAPSED_SEC = 1.5
 IDLE_POLL_EXPANDED_SEC = 0.45
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_ubyte),
+        ("BlendFlags", ctypes.c_ubyte),
+        ("SourceConstantAlpha", ctypes.c_ubyte),
+        ("AlphaFormat", ctypes.c_ubyte),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -91,6 +113,158 @@ def _virtual_screen_rect() -> Tuple[int, int, int, int]:
     if vw <= 0 or vh <= 0:
         return 0, 0, 2560, 1600
     return vx, vy, vw, vh
+
+
+def get_cursor_phys_pos() -> Optional[Tuple[int, int]]:
+    try:
+        pt = wt.POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    except Exception:
+        pass
+    return None
+
+
+def get_monitor_work_phys_rect(x: int, y: int) -> Tuple[int, int, int, int]:
+    """返回包含物理坐标 (x, y) 的显示器工作区 (left, top, right, bottom)。"""
+    try:
+        u32 = ctypes.windll.user32
+        u32.MonitorFromPoint.restype = ctypes.c_void_p
+        mon = u32.MonitorFromPoint(wt.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+        if mon:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if u32.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+                w = mi.rcWork
+                return int(w.left), int(w.top), int(w.right), int(w.bottom)
+    except Exception:
+        pass
+    vx, vy, vw, vh = _virtual_screen_rect()
+    return vx, vy, vx + vw, vy + vh
+
+
+class LayeredDragSurface:
+    """可复用的零拷贝 DIBSection 离屏表面，用于原子 UpdateLayeredWindow 提交。"""
+
+    def __init__(self, width: int, height: int, dpr: float) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self.dpr = float(dpr)
+        self._hdc_mem = 0
+        self._hbmp = 0
+        self._old_obj = 0
+        self._dib_arr = None
+        self.qimg: Optional[QImage] = None
+
+        u32 = ctypes.windll.user32
+        g32 = ctypes.windll.gdi32
+        u32.GetDC.restype = ctypes.c_void_p
+        g32.CreateCompatibleDC.restype = ctypes.c_void_p
+        g32.CreateDIBSection.restype = ctypes.c_void_p
+        g32.SelectObject.restype = ctypes.c_void_p
+
+        hdc_scr = u32.GetDC(None)
+        if not hdc_scr:
+            return
+        try:
+            self._hdc_mem = g32.CreateCompatibleDC(ctypes.c_void_p(hdc_scr))
+            if not self._hdc_mem:
+                return
+            bih = _BITMAPINFOHEADER(
+                ctypes.sizeof(_BITMAPINFOHEADER),
+                self.width,
+                -self.height,  # 顶向下 32 位 DIB
+                1,
+                32,
+                0,
+                self.width * self.height * 4,
+                0,
+                0,
+                0,
+                0,
+            )
+            bits = ctypes.c_void_p()
+            self._hbmp = g32.CreateDIBSection(
+                ctypes.c_void_p(self._hdc_mem),
+                ctypes.byref(bih),
+                0,
+                ctypes.byref(bits),
+                None,
+                0,
+            )
+            if not self._hbmp or not bits.value:
+                self.release()
+                return
+            self._old_obj = g32.SelectObject(ctypes.c_void_p(self._hdc_mem), ctypes.c_void_p(self._hbmp))
+            self._dib_arr = (ctypes.c_ubyte * (self.width * self.height * 4)).from_address(bits.value)
+            self.qimg = QImage(
+                self._dib_arr,
+                self.width,
+                self.height,
+                self.width * 4,
+                QImage.Format_ARGB32_Premultiplied,
+            )
+            self.qimg.setDevicePixelRatio(self.dpr)
+        finally:
+            u32.ReleaseDC(None, ctypes.c_void_p(hdc_scr))
+
+    @property
+    def valid(self) -> bool:
+        return self.qimg is not None and bool(self._hdc_mem) and bool(self._hbmp)
+
+    def matches(self, width: int, height: int, dpr: float) -> bool:
+        return (
+            self.valid
+            and self.width == int(width)
+            and self.height == int(height)
+            and abs(self.dpr - float(dpr)) < 1e-3
+        )
+
+    def commit(self, hwnd: int, phys_x: int, phys_y: int, opacity: float = 1.0) -> bool:
+        if not self.valid or not hwnd:
+            return False
+        u32 = ctypes.windll.user32
+        u32.GetDC.restype = ctypes.c_void_p
+        hdc_scr = u32.GetDC(None)
+        if not hdc_scr:
+            return False
+        try:
+            alpha = max(0, min(255, int(round(opacity * 255.0))))
+            pt_dst = wt.POINT(int(phys_x), int(phys_y))
+            sz = wt.SIZE(self.width, self.height)
+            pt_src = wt.POINT(0, 0)
+            bf = _BLENDFUNCTION(AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA)
+            ok = u32.UpdateLayeredWindow(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_void_p(hdc_scr),
+                ctypes.byref(pt_dst),
+                ctypes.byref(sz),
+                ctypes.c_void_p(self._hdc_mem),
+                ctypes.byref(pt_src),
+                0,
+                ctypes.byref(bf),
+                ULW_ALPHA,
+            )
+            return bool(ok)
+        except Exception:
+            return False
+        finally:
+            u32.ReleaseDC(None, ctypes.c_void_p(hdc_scr))
+
+    def release(self) -> None:
+        # 必须先释放引用 DIB 内存的 QImage 与 c_ubyte 数组，再销毁 GDI 位图
+        self.qimg = None
+        self._dib_arr = None
+        g32 = ctypes.windll.gdi32
+        if self._old_obj and self._hdc_mem:
+            g32.SelectObject(ctypes.c_void_p(self._hdc_mem), ctypes.c_void_p(self._old_obj))
+            self._old_obj = 0
+        if self._hbmp:
+            g32.DeleteObject(ctypes.c_void_p(self._hbmp))
+            self._hbmp = 0
+        if self._hdc_mem:
+            g32.DeleteDC(ctypes.c_void_p(self._hdc_mem))
+            self._hdc_mem = 0
 
 
 def capture_screen_bgra(x: int, y: int, w: int, h: int) -> Optional[bytes]:
@@ -282,8 +456,10 @@ class LiveBackdropManager(QObject):
         self._affinity: Dict[int, Tuple[int, bool]] = {}  # wid -> (hwnd, excluded)
         self._lock = threading.Lock()
         self._frames: Dict[int, Tuple[QPixmap, float]] = {}
-        self._drag_snapshot: Optional[Tuple[QPixmap, QImage, int, int, int, int, int]] = None
+        self._drag_snapshot: Optional[Tuple[QImage, QImage, int, int, int, int, int]] = None
         self._smooth_drag_lum: Dict[int, float] = {}
+        self._paint_override: Dict[int, Tuple[int, int, int, int]] = {}
+        self._drag_surfaces: Dict[int, LayeredDragSurface] = {}
         self._dragging = False
         self._last_fg_sig: Optional[Tuple[int, int, int, int, int]] = None
         self._last_capture_at = 0.0
@@ -299,8 +475,14 @@ class LiveBackdropManager(QObject):
     def is_dragging(self) -> bool:
         return self._dragging
 
+    def _release_drag_surfaces(self) -> None:
+        for surf in self._drag_surfaces.values():
+            surf.release()
+        self._drag_surfaces.clear()
+        self._paint_override.clear()
+
     def begin_drag(self) -> None:
-        """拖动开始时拍一次整屏模糊快照，拖动过程中零 BitBlt。"""
+        """拖动开始时拍一次整屏模糊快照并放大至 1:1 物理分辨率，拖动过程中零 BitBlt。"""
         if not self._enabled:
             return
         self._dragging = True
@@ -313,19 +495,57 @@ class LiveBackdropManager(QObject):
         raw = QImage(buf, vw, vh, vw * 4, QImage.Format_RGB32)
         blurred = _pyramid_blur_image(raw, vw, vh)
         lum_img = blurred.scaled(128, 80, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        padded = _pad_small(blurred, DRAG_PAD_PX)
+        full_blur = blurred.scaled(vw, vh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        padded = _pad_small(full_blur, DRAG_PAD_PX)
         self._smooth_drag_lum.clear()
-        self._drag_snapshot = (QPixmap.fromImage(padded), lum_img, vx, vy, vw, vh, DRAG_PAD_PX)
+        self._drag_snapshot = (padded, lum_img, vx, vy, vw, vh, DRAG_PAD_PX)
 
     def end_drag(self) -> None:
-        """结束拖动：保留快照直至下一帧实时画面到达，避免松手闪黑。"""
+        """结束拖动：释放 DIB 离屏表面，保留快照直至下一帧实时画面到达避免闪黑。"""
         self._dragging = False
+        self._release_drag_surfaces()
         self._smooth_drag_lum.clear()
         self._last_union_sig = None
         self.request_refresh()
 
+    def atomic_render_and_move(self, widget: QWidget, phys_x: int, phys_y: int) -> bool:
+        """把新坐标对应的整窗画面离屏绘制，再单次 UpdateLayeredWindow 原子提交位置+像素。"""
+        if not (self._enabled and self._dragging):
+            return False
+        try:
+            hwnd = int(widget.winId())
+            if not hwnd:
+                return False
+            dpr = float(widget.devicePixelRatioF())
+            rect = get_window_phys_rect(hwnd)
+            if rect is not None:
+                rw, rh = rect[2], rect[3]
+            else:
+                rw = max(1, int(round(widget.width() * dpr)))
+                rh = max(1, int(round(widget.height() * dpr)))
+            wid = id(widget)
+            surf = self._drag_surfaces.get(wid)
+            if surf is None or not surf.matches(rw, rh, dpr):
+                if surf is not None:
+                    surf.release()
+                surf = LayeredDragSurface(rw, rh, dpr)
+                if not surf.valid:
+                    return False
+                self._drag_surfaces[wid] = surf
+            self._paint_override[wid] = (int(phys_x), int(phys_y), rw, rh)
+            try:
+                surf.qimg.fill(Qt.transparent)
+                flags = QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren
+                widget.render(surf.qimg, QPoint(0, 0), QRegion(), flags)
+            finally:
+                self._paint_override.pop(wid, None)
+            return surf.commit(hwnd, phys_x, phys_y, opacity=float(widget.windowOpacity()))
+        except Exception:
+            return False
+
     def invalidate_cache(self) -> None:
         """清空帧与窗口句柄缓存（例如睡眠唤醒重建原生 HWND 后调用）。"""
+        self._release_drag_surfaces()
         self._frames.clear()
         self._affinity.clear()
         self._drag_snapshot = None
@@ -382,6 +602,7 @@ class LiveBackdropManager(QObject):
                 w.update()
         if not enabled:
             self._dragging = False
+            self._release_drag_surfaces()
             self._drag_snapshot = None
             self._smooth_drag_lum.clear()
             self._frames.clear()
@@ -426,6 +647,7 @@ class LiveBackdropManager(QObject):
             if w is not None:
                 set_exclude_from_capture(w, False)
         self._dragging = False
+        self._release_drag_surfaces()
         self._drag_snapshot = None
         self._smooth_drag_lum.clear()
         self._frames.clear()
@@ -446,35 +668,38 @@ class LiveBackdropManager(QObject):
         clip_path: QPainterPath,
     ) -> Optional[float]:
         if self._drag_snapshot is not None:
-            pm, lum_img, vx, vy, vw, vh, pad_px = self._drag_snapshot
-            if not pm.isNull() and vw > 0 and vh > 0:
-                rect = None
-                try:
-                    rect = get_window_phys_rect(int(widget.winId()))
-                except RuntimeError:
-                    rect = None
+            drag_img, lum_img, vx, vy, vw, vh, pad_px = self._drag_snapshot
+            if not drag_img.isNull() and vw > 0 and vh > 0:
+                wid = id(widget)
+                rect = self._paint_override.get(wid)
+                if rect is None:
+                    try:
+                        rect = get_window_phys_rect(int(widget.winId()))
+                    except RuntimeError:
+                        rect = None
                 if rect is None:
                     rect = (widget.x(), widget.y(), widget.width(), widget.height())
                 rx, ry, rw, rh = rect
-                inner_w = max(1, pm.width() - 2 * pad_px)
-                inner_h = max(1, pm.height() - 2 * pad_px)
+                inner_w = max(1, drag_img.width() - 2 * pad_px)
+                inner_h = max(1, drag_img.height() - 2 * pad_px)
+                sx_ratio = inner_w / vw
+                sy_ratio = inner_h / vh
                 src = QRectF(
-                    pad_px + (rx - vx) * (inner_w / vw),
-                    pad_px + (ry - vy) * (inner_h / vh),
-                    max(1.0, rw * (inner_w / vw)),
-                    max(1.0, rh * (inner_h / vh)),
+                    pad_px + (rx - vx) * sx_ratio,
+                    pad_px + (ry - vy) * sy_ratio,
+                    max(1.0, rw * sx_ratio),
+                    max(1.0, rh * sy_ratio),
                 )
                 painter.save()
                 painter.setClipPath(clip_path)
                 painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                painter.drawPixmap(
+                painter.drawImage(
                     QRectF(0.0, 0.0, float(widget.width()), float(widget.height())),
-                    pm,
+                    drag_img,
                     src,
                 )
                 painter.restore()
                 lum = _local_luminance(lum_img, rx, ry, rw, rh, vx, vy, vw, vh)
-                wid = id(widget)
                 prev = self._smooth_drag_lum.get(wid)
                 lum = lum if prev is None else (prev * 0.72 + lum * 0.28)
                 self._smooth_drag_lum[wid] = lum

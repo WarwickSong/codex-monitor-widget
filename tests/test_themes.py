@@ -212,6 +212,9 @@ class TestLiveBackdrop(unittest.TestCase):
                 mgr.begin_drag()
                 self.assertTrue(mgr.is_dragging)
                 self.assertEqual(calls["n"], 1)
+                from themes.live_backdrop import DRAG_PAD_PX
+                drag_img = mgr._drag_snapshot[0]
+                self.assertEqual((drag_img.width(), drag_img.height()), (400 + 2 * DRAG_PAD_PX, 200 + 2 * DRAG_PAD_PX))
 
                 canvas = QImage(120, 80, QImage.Format_ARGB32_Premultiplied)
                 path = QPainterPath()
@@ -238,6 +241,40 @@ class TestLiveBackdrop(unittest.TestCase):
                 self.assertGreater(lum_steps[-1], 180.0)
                 mgr.end_drag()
                 self.assertFalse(mgr.is_dragging)
+        finally:
+            mgr.shutdown()
+            w.close()
+
+    def test_atomic_render_and_move_updates_hwnd_position_atomically(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QWidget
+        from themes.live_backdrop import get_window_phys_rect
+
+        mgr = LiveBackdropManager()
+        w = QWidget()
+        w.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool)
+        w.setAttribute(Qt.WA_TranslucentBackground)
+        w.setGeometry(180, 160, 160, 60)
+        w.show()
+        _APP.processEvents()
+
+        old_rect = get_window_phys_rect(int(w.winId()))
+        self.assertIsNotNone(old_rect)
+        tx, ty = old_rect[0] + 40, old_rect[1] + 25
+
+        try:
+            with patch("themes.live_backdrop._virtual_screen_rect", return_value=(0, 0, 800, 600)), \
+                 patch("themes.live_backdrop.capture_screen_bgra",
+                       return_value=bytes((0x99, 0x66, 0x33, 0xFF)) * (800 * 600)):
+                mgr.register(w)
+                mgr._enabled = True
+                mgr.begin_drag()
+                ok = mgr.atomic_render_and_move(w, tx, ty)
+                self.assertTrue(ok)
+                new_rect = get_window_phys_rect(int(w.winId()))
+                self.assertEqual(new_rect[:2], (tx, ty))
+                mgr.end_drag()
+                self.assertEqual(len(mgr._drag_surfaces), 0)
         finally:
             mgr.shutdown()
             w.close()
