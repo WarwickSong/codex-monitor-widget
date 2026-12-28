@@ -162,3 +162,7 @@ codex-monitor-widget/
 ```
 
 如果觉得有用，欢迎 Star 或提 Issue 反馈你的桌面环境与使用体验。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。第三方材料遵循各自的许可条款。
