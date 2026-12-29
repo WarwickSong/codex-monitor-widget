@@ -98,11 +98,66 @@ class TestSessionTotals(unittest.TestCase):
             ts_rec, turn, out, secs = s.token_recs[0]
             self.assertAlmostEqual(ts_rec, record_ts, places=3)
             self.assertEqual((turn, out), ("t1", 120))
-            self.assertAlmostEqual(secs, 5.0, places=3)
+            # user message at base (02:00:41Z) -> token_usage_record at base+6 (02:00:47Z)
+            self.assertAlmostEqual(secs, 6.0, places=3)
             # output_tokens 已含 reasoning_output_tokens
             self.assertEqual(len(s.count_samples), 1)
             ts, pct, resets, inp, cached, out = s.count_samples[0]
             self.assertEqual((pct, resets, inp, cached, out), (1.5, 1000, 120, 80, 30))
+
+    def test_buffered_astra_response_uses_request_dispatch_time(self):
+        """缓冲吐字模型（如 gpt-6.3-astra）应从工具输出回传起算，避免 5429/2.14s 虚高。"""
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "rollout-2026-12-29T12-06-00-01a2-astra.jsonl"
+            end_ts = datetime.fromisoformat("2026-12-29T04:08:29.650+00:00").timestamp()
+            burst_ms = int((end_ts - 2.0) * 1000)
+            f.write_text("\n".join([
+                '{"timestamp":"2026-12-29T04:06:11.735Z","type":"session_meta",'
+                '"payload":{"id":"astra-1","model":"gpt-6.3-astra","thread_source":"user"}}',
+                '{"timestamp":"2026-12-29T04:06:36.930Z","type":"response_item",'
+                '"payload":{"type":"custom_tool_call_output","output":"ok"}}',
+                '{"timestamp":"2026-12-29T04:08:27.655Z","type":"event_msg",'
+                '"payload":{"type":"item_completed","item":{"type":"Reasoning"},'
+                '"started_at_ms":%d,"completed_at_ms":%d}}' % (burst_ms, burst_ms),
+                '{"timestamp":"2026-12-29T04:08:29.643Z","type":"response_item",'
+                '"payload":{"type":"message","role":"assistant",'
+                '"internal_chat_message_metadata_passthrough":{"create_time":%.3f}}}' % (end_ts - 2.14),
+                '{"timestamp":"2026-12-29T04:08:29.650Z","type":"token_usage_record",'
+                '"payload":{"thread_id":"astra-1","turn_id":"t1",'
+                '"usage":{"output_tokens":5429}}}',
+                _count_evt("2026-12-29T04:08:29.659Z", 208658, 206895, 5429, "5.0", 2000),
+            ]), encoding="utf-8")
+            s = session_totals(f, since_ts=0)
+            self.assertEqual(len(s.token_recs), 1)
+            _, _, out, secs = s.token_recs[0]
+            self.assertEqual(out, 5429)
+            self.assertAlmostEqual(secs, 112.72, places=2)
+            stats = inference_stats([s], window_min=60.0, now=end_ts + 10.0)
+            self.assertAlmostEqual(stats["rate"], 5429 / 112.72, delta=0.1)
+
+    def test_throughput_fallback_and_sleep_gap_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "rollout-2026-12-29T12-00-00-01a2-guard.jsonl"
+            t_fb = datetime.fromisoformat("2026-12-29T04:00:10+00:00").timestamp()
+            f.write_text("\n".join([
+                '{"timestamp":"2026-12-29T04:00:00Z","type":"session_meta",'
+                '"payload":{"id":"g1","model":"gpt-6.3-astra","thread_source":"user"}}',
+                # 无 UserMessage / *_output 时退回输出项 create_time
+                '{"timestamp":"2026-12-29T04:00:09Z","type":"response_item",'
+                '"payload":{"type":"message","role":"assistant",'
+                '"internal_chat_message_metadata_passthrough":{"create_time":%.3f}}}' % (t_fb - 4.0),
+                '{"timestamp":"2026-12-29T04:00:10Z","type":"token_usage_record",'
+                '"payload":{"thread_id":"g1","turn_id":"t1","usage":{"output_tokens":200}}}',
+                # 跨睡眠超过 10 分钟的异常间隔应忽略
+                '{"timestamp":"2026-12-29T04:01:00Z","type":"response_item",'
+                '"payload":{"type":"custom_tool_call_output","output":"ok"}}',
+                '{"timestamp":"2026-12-29T04:15:00Z","type":"token_usage_record",'
+                '"payload":{"thread_id":"g1","turn_id":"t2","usage":{"output_tokens":500}}}',
+                _count_evt("2026-12-29T04:15:00Z", 100, 0, 700, "1.0", 2000),
+            ]), encoding="utf-8")
+            s = session_totals(f, since_ts=0)
+            self.assertEqual(len(s.token_recs), 1)
+            self.assertAlmostEqual(s.token_recs[0][3], 4.0, places=3)
 
     def test_inference_stats_groups_subagents_and_averages(self):
         now = 100_000.0
