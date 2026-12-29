@@ -118,14 +118,19 @@ _RESPONSE_START_TYPES = {
     "web_search_call", "compaction",
 }
 _ITEM_COMPLETED_START_TYPES = {"Reasoning", "AgentMessage", "ContextCompaction"}
+_REQUEST_DISPATCH_TYPES = frozenset({
+    "custom_tool_call_output", "function_call_output", "local_shell_call_output",
+})
+MAX_TURN_SECS = 600.0  # 单步超过 10 分钟视为睡眠/异常中断，不计入速率
 
 
 def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]:
     """一个 rollout 文件 → 会话汇总 + 近期逐次输出与响应生成时长。
 
-    每个 token_usage_record 对应一次模型响应。响应的起点取该响应里最早的
-    输出项：response_item 的 create_time，或 item_completed 的 started_at_ms。
-    终点是 token_usage_record 的 timestamp，两者之差就是这条响应的生成时长。
+    每个 token_usage_record 对应一次模型响应。响应起点优先取该次请求发出事件
+    （用户消息或工具结果回传事件）的 timestamp，避免 gpt-6.3-astra 这类先在服务端
+    思考/缓冲再集中吐出输出项的模型把生成时长严重低估；若缺少请求发出事件，
+    再退回输出项最早的 create_time / started_at_ms。
     """
     first = last = None
     thread_id = parent_id = None
@@ -134,6 +139,7 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
     token_recs: list = []
     count_samples: list = []
     pending_starts: list = []
+    req_start_ts: Optional[float] = None
     last_usage_ts: Optional[float] = None
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
@@ -173,6 +179,11 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                         continue
                     pay = evt.get("payload") or {}
                     typ = pay.get("type")
+                    if (typ == "message" and pay.get("role") == "user") or typ in _REQUEST_DISPATCH_TYPES:
+                        evt_ts = _evt_ts(evt)
+                        if evt_ts is not None:
+                            req_start_ts = evt_ts
+                        continue
                     if typ == "message":
                         if pay.get("role") != "assistant":
                             continue
@@ -202,8 +213,19 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                         t for t in pending_starts
                         if (last_usage_ts is None or t >= last_usage_ts) and t <= ts
                     ]
-                    secs = ts - min(starts) if starts else 0.0
+                    item_secs = ts - min(starts) if starts else 0.0
+                    req_secs = 0.0
+                    if (
+                        req_start_ts is not None
+                        and (last_usage_ts is None or req_start_ts >= last_usage_ts)
+                        and 0.0 < (ts - req_start_ts) < MAX_TURN_SECS
+                    ):
+                        req_secs = ts - req_start_ts
+                    secs = max(req_secs, item_secs)
+                    if secs >= MAX_TURN_SECS:
+                        secs = 0.0
                     pending_starts.clear()
+                    req_start_ts = None
                     last_usage_ts = ts
                     if ts >= since_ts and secs > 0:
                         token_recs.append((
@@ -219,7 +241,13 @@ def session_totals(path: Path, since_ts: float = 0.0) -> Optional[SessionTokens]
                     pay = evt.get("payload") or {}
                     if pay.get("type") != "item_completed":
                         continue
-                    if (pay.get("item") or {}).get("type") not in _ITEM_COMPLETED_START_TYPES:
+                    item_type = (pay.get("item") or {}).get("type")
+                    if item_type == "UserMessage":
+                        evt_ts = _evt_ts(evt)
+                        if evt_ts is not None:
+                            req_start_ts = evt_ts
+                        continue
+                    if item_type not in _ITEM_COMPLETED_START_TYPES:
                         continue
                     started = pay.get("started_at_ms")
                     if not started:
@@ -320,10 +348,12 @@ MIN_RATE_OUT = 100    # 输出太少时噪声大
 
 def inference_stats(sessions: list[SessionTokens], window_min: float = 60.0,
                     now: Optional[float] = None) -> dict:
-    """近 N 分钟的推理吞吐：按根对话汇总输出 token ÷ 响应生成时长。
+    """近 N 分钟的推理吞吐：按根对话汇总输出 token ÷ 端到端响应生成时长。
 
-    输出 token 与生成时长都按完整的模型响应统计：包含推理、正文、工具调用
-    参数和上下文压缩，不再只拿正文/推理的时长去配全部输出。内部安全复核
+    时长优先从用户消息或工具输出回传（请求发出）算到 token_usage_record，
+    覆盖服务端思考与输出缓冲耗时（与 Antigravity 口径一致，避免
+    gpt-6.3-astra 这类集中吐出输出项的模型把速度算虚高）；单步超过
+    10 分钟的睡眠/中断样本会被忽略。内部安全复核
     （thread_source=guardian_review，另一个模型 codex-auto-review）不计入。
     普通子代理线程仍归入其父对话。剔除生成不足 3 秒或输出不足 100 token
     的短对话，并对有效对话取中位数，避免单次短响应把速率拉爆。
