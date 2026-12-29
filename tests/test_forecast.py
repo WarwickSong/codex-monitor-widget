@@ -88,9 +88,40 @@ class TestRatePooling(unittest.TestCase):
         f = forecast(35.0, datetime(2026, 10, 18, 12), 10080,
                      now=datetime(2026, 10, 12, 12), history_samples=samples)
         self.assertFalse(f.fallback_wd)
-        # 正增量：上一周期 100 + 当前 20 + 20；负的 -5 不参与
-        self.assertAlmostEqual(f.rate_all, 140.0 / 48.0)
+        # 高水位累加：上一周期 100 + 当前 20 + (35-20)；-5 抖动不重复计入
+        self.assertAlmostEqual(f.rate_all, 135.0 / 48.0)
         self.assertGreater(f.rate_all, 0)
+
+    def test_replica_jitter_does_not_accumulate_phantom_burn(self):
+        from datetime import timedelta
+        t0 = datetime(2026, 12, 26, 21, 0)
+        samples = [(t0, 5.92), (t0 + timedelta(hours=1), 9.66)]
+        for i in range(100):
+            samples.append((t0 + timedelta(hours=1, minutes=2 * i + 1), 9.85 if i % 2 == 0 else 9.66))
+        samples.extend([
+            (t0 + timedelta(hours=20), 13.12),
+            (t0 + timedelta(hours=40), 11.56),
+            (t0 + timedelta(hours=50), 0.0),
+            (t0 + timedelta(hours=74), 2.11),
+        ])
+        now = t0 + timedelta(hours=74)
+        resets = datetime(2027, 1, 2, 16, 57)
+        f = forecast(2.11, resets, 10080, now=now, history_samples=samples)
+        self.assertFalse(f.fallback_wd)
+        self.assertGreater(f.every_day.days_left, 20.0)
+        self.assertGreater(f.every_day.end_remaining_pct, 75.0)
+
+    def test_mid_window_reset_starts_new_segment(self):
+        samples = [
+            (datetime(2026, 10, 10, 12), 0.0),
+            (datetime(2026, 10, 11, 12), 12.0),
+            (datetime(2026, 10, 12, 12), 0.0),
+            (datetime(2026, 10, 14, 12), 5.0),
+        ]
+        f = forecast(5.0, datetime(2026, 10, 17, 12), 10080,
+                     now=datetime(2026, 10, 14, 12), history_samples=samples)
+        self.assertFalse(f.fallback_wd)
+        self.assertAlmostEqual(f.rate_all, 17.0 / 96.0)
 
     def test_stable_current_ignores_previous(self):
         # 当前窗口已过 5 天，直接用当前窗口，不再混入上一周期

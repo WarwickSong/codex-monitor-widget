@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 MIN_ELAPSED_H = 0.5  # 防除零下限
 MIN_STABLE_SPAN_H = 3 * 24  # 当前窗口满 3 天才单独使用；否则和上一周期合并
+RESET_DROP_PCT = 8.0  # 较当前高水位回落 >=8%（或从 >=5% 归零）视为真实重置/退还
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,9 @@ def working_hours_between(start: datetime, end: datetime) -> float:
 def _window_rate(samples, start: datetime, end: datetime, include_end: bool):
     """一个额度窗口内的 (总消耗%, 工作日消耗%, 观测小时, 工作日小时)。
 
-    负增量（周重置、服务端回退）直接跳过，避免污染速率。
+    采用高水位线累加：忽略服务端多副本缓存造成的微幅来回抖动（避免虚增消耗）；
+    较当前高水位回落 >= RESET_DROP_PCT 或从 >=5% 跌回 <=0.5% 视为真实重置/退还，
+    从新低点重新起算增量。
     """
     if include_end:
         pts = [(t, u) for t, u in samples if start <= t <= end]
@@ -61,14 +64,17 @@ def _window_rate(samples, start: datetime, end: datetime, include_end: bool):
     if span_h < MIN_ELAPSED_H:
         return None
     total = wd = 0.0
+    peak = pts[0][1]
     for (t1, u1), (t2, u2) in zip(pts, pts[1:]):
-        delta = u2 - u1
-        if delta <= 0:
-            continue
-        total += delta
-        mid = t1 + (t2 - t1) / 2
-        if mid.weekday() < 5:
-            wd += delta
+        if u2 > peak:
+            delta = u2 - peak
+            total += delta
+            mid = t1 + (t2 - t1) / 2
+            if mid.weekday() < 5:
+                wd += delta
+            peak = u2
+        elif (peak - u2) >= RESET_DROP_PCT or (u2 <= 0.5 and peak >= 5.0):
+            peak = u2
     wd_h = working_hours_between(pts[0][0], pts[-1][0])
     if total <= 0 or wd_h <= 0:
         return None
