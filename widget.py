@@ -537,11 +537,13 @@ class PoolSummaryCanvas(QWidget):
         w = float(self.width())
         global_stale = self._owner.global_stale
         alert = (not global_stale) and pv.status in ("burst", "fast")
+        warn = (not global_stale) and pv.status == "tight"
 
         main_c = parse_color(th.text_main)
         sub_c = parse_color(th.text_sub)
         faint_c = parse_color(th.text_faint)
         red_c = parse_color(th.accent_red)
+        warn_c = parse_color(th.accent_warn)
 
         if pv.status == "unavail":
             mono = th.icon_mono_color(False)
@@ -557,14 +559,14 @@ class PoolSummaryCanvas(QWidget):
             return
 
         if th.is_instrument:
-            mono = th.icon_mono_color(alert)
+            mono = th.icon_mono_color(alert, warn=warn)
             draw_model_icon(p, QRectF(0.0, 5.0, 14.0, 14.0), pv.pool_id, mono_color=mono)
             p.setFont(_make_font(th, 12))
             p.setPen(main_c)
             p.drawText(QRectF(21.0, 2.0, w - 90.0, 20.0),
                        Qt.AlignVCenter | Qt.AlignLeft, pv.label.upper())
             pct_str = f"{round(pv.weekly_remain_pct):02d}"
-            pct_c = red_c if (not global_stale and pv.status == "fast") else main_c
+            pct_c = red_c if (not global_stale and pv.status == "fast") else (warn_c if warn else main_c)
             p.setFont(_make_font(th, 12))
             p.setPen(sub_c)
             p.drawText(QRectF(w - 14.0, 5.0, 14.0, 17.0), Qt.AlignBottom | Qt.AlignRight, "%")
@@ -581,18 +583,13 @@ class PoolSummaryCanvas(QWidget):
 
         pct_txt = f"{round(pv.weekly_remain_pct)}%"
         p.setFont(_make_font(th, 16, bold=True))
-        p.setPen(red_c if (not global_stale and pv.status == "fast") else main_c)
+        p.setPen(red_c if (not global_stale and pv.status == "fast") else (warn_c if warn else main_c))
         p.drawText(QRectF(w - 72.0, -1.0, 72.0, 22.0), Qt.AlignVCenter | Qt.AlignRight, pct_txt)
 
         # 第 2 行：可撑 / 重置 + 剩 ≈ 万
-        short_runway = (
-            pv.runway_days is not None
-            and pv.reset_weekly_days is not None
-            and pv.runway_days < pv.reset_weekly_days
-        )
         runway_txt = f"可撑 {_fmt_days(pv.runway_days)} 天 · 重置 {_fmt_days(pv.reset_weekly_days)} 天"
         p.setFont(_make_font(th, 11))
-        p.setPen(red_c if (not global_stale and short_runway) else sub_c)
+        p.setPen(red_c if (not global_stale and pv.status == "fast") else (warn_c if warn else sub_c))
         p.drawText(QRectF(0.0, 25.0, w - 88.0, 17.0), Qt.AlignVCenter | Qt.AlignLeft, runway_txt)
 
         rem_txt = f"剩 ≈ {fmt_tok(pv.remain_equiv_tokens)}" if pv.remain_equiv_tokens else "校准中"
@@ -642,17 +639,14 @@ class InstrumentSubCanvas(QWidget):
         p.setRenderHint(QPainter.TextAntialiasing, True)
         w = float(self.width())
         global_stale = self._owner.global_stale
+        warn = (not global_stale) and pv.status == "tight"
         main_c = QColor(th.text_main)
         sub_c = QColor(th.text_sub)
         red_c = QColor(th.accent_red)
+        warn_c = QColor(th.accent_warn)
 
-        short_runway = (
-            pv.runway_days is not None
-            and pv.reset_weekly_days is not None
-            and pv.runway_days < pv.reset_weekly_days
-        )
         p.setFont(_make_font(th, 11))
-        p.setPen(red_c if (not global_stale and short_runway) else sub_c)
+        p.setPen(red_c if (not global_stale and pv.status == "fast") else (warn_c if warn else sub_c))
         p.drawText(
             QRectF(0.0, 0.0, w - 82.0, 16.0),
             Qt.AlignVCenter | Qt.AlignLeft,
@@ -912,11 +906,12 @@ class PanelHeaderCanvas(QWidget):
             p.setPen(sub_c)
             p.drawText(QRectF(0.0, 0.0, 150.0, 18.0), Qt.AlignVCenter | Qt.AlignLeft, "QUOTA · 额度")
             any_alert = vm.is_stale or any(pv.status in ("burst", "fast") for pv in vm.pools)
+            any_warn = any(pv.status == "tight" for pv in vm.pools)
             ts_txt = f"{vm.stale_minutes}M 前" if vm.is_stale and vm.stale_minutes else (vm.updated_time_text or "--")
             tw = _text_w(th, ts_txt, 11)
             dot_x = w - tw - 12.0
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor("#FF4F00") if any_alert else QColor("#BDB8AE"))
+            p.setBrush(QColor("#FF4F00") if any_alert else (warn_c if any_warn else QColor("#BDB8AE")))
             p.drawEllipse(QPointF(dot_x, 9.0), 4.0, 4.0)
             p.setPen(QColor("#FF4F00") if vm.is_stale else sub_c)
             p.drawText(QRectF(0.0, 0.0, w, 18.0), Qt.AlignVCenter | Qt.AlignRight, ts_txt)
@@ -930,7 +925,7 @@ class PanelHeaderCanvas(QWidget):
             else:
                 summary = "等待读取额度…"
             p.setFont(_make_font(th, 11))
-            p.setPen(main_c if any_alert else sub_c)
+            p.setPen(main_c if (any_alert or any_warn) else sub_c)
             p.drawText(QRectF(0.0, 22.0, w, 20.0), Qt.AlignVCenter | Qt.AlignLeft, summary)
             return
 
@@ -966,6 +961,12 @@ class PanelHeaderCanvas(QWidget):
                 label_txt = f"{f.label} · 本周剩余"
                 big_txt = f"{round(f.weekly_remain_pct or 0)}%"
                 big_c = red_c
+                line1 = f"可撑 {_fmt_days(f.runway_days)} 天 · {_fmt_days(f.reset_weekly_days)} 天后重置"
+                line2 = vm.advice or ""
+            elif f.status == "tight":
+                label_txt = f"{f.label} · 本周略紧"
+                big_txt = f"{round(f.weekly_remain_pct or 0)}%"
+                big_c = warn_c
                 line1 = f"可撑 {_fmt_days(f.runway_days)} 天 · {_fmt_days(f.reset_weekly_days)} 天后重置"
                 line2 = vm.advice or ""
             else:
@@ -1210,6 +1211,13 @@ class PillContent(QWidget):
                     "main_color": th.accent_red,
                     "sub": f"撑{_fmt_days(f.runway_days)}D",
                 }
+            if f.status == "tight":
+                return {
+                    "icon": f.pool_id,
+                    "main": f"{round(f.weekly_remain_pct or 0):02d}%",
+                    "main_color": th.accent_warn,
+                    "sub": f"撑{_fmt_days(f.runway_days)}D",
+                }
             return {
                 "icon": f.pool_id,
                 "main": f"{round(f.weekly_remain_pct or 0):02d}%",
@@ -1229,6 +1237,13 @@ class PillContent(QWidget):
                 "main": f"{round(f.weekly_remain_pct or 0)}%",
                 "main_color": th.accent_red,
                 "sub": "撑不到重置",
+            }
+        if f.status == "tight":
+            return {
+                "icon": f.pool_id,
+                "main": f"{round(f.weekly_remain_pct or 0)}%",
+                "main_color": th.accent_warn,
+                "sub": "节奏偏紧",
             }
         return {
             "icon": f.pool_id,
@@ -1259,8 +1274,9 @@ class PillContent(QWidget):
                 x += 18.0
             elif parts["icon"]:
                 alert = (not vm.is_stale) and vm.focus is not None and vm.focus.status in ("burst", "fast")
+                warn = (not vm.is_stale) and vm.focus is not None and vm.focus.status == "tight"
                 draw_model_icon(p, QRectF(x, cy - 6.5, 13.0, 13.0), parts["icon"],
-                                mono_color=th.icon_mono_color(alert))
+                                mono_color=th.icon_mono_color(alert, warn=warn))
                 x += 18.0
             p.setFont(_make_font(th, 12, bold=True))
             p.setPen(parse_color(parts["main_color"]))

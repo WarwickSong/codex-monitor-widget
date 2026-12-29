@@ -57,7 +57,7 @@ class Theme(ABC):
     text_sub: str = "rgba(255,255,255,0.72)"
     text_faint: str = "rgba(255,255,255,0.50)"
     accent_red: str = "#FF6B61"
-    accent_warn: str = "#FFC24A"
+    accent_warn: str = "#F6C453"
     pin_active: str = "#34D961"
     pin_inactive: str = "rgba(255,255,255,0.55)"
     divider_color: str = "rgba(255,255,255,0.12)"
@@ -97,6 +97,6 @@ class Theme(ABC):
     def menu_qss(self) -> str:
         """返回适配当前风格的 QMenu QSS。"""
 
-    def icon_mono_color(self, alert: bool) -> Optional[QColor]:
+    def icon_mono_color(self, alert: bool, warn: bool = False) -> Optional[QColor]:
         """玻璃风格返回 None（使用彩色品牌图标），精密仪器返回单色。"""
         return None

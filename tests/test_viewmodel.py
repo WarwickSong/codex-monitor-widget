@@ -188,6 +188,102 @@ class TestQuotaStore(unittest.TestCase):
         self.assertAlmostEqual(series["claude"][0][1], 100.0)
         self.assertAlmostEqual(series["claude"][1][1], 50.0)
 
+    def test_two_tier_alert_tight_vs_fast_thresholds(self):
+        from unittest.mock import patch
+        from forecast import Forecast, Scenario
+
+        now = datetime(2026, 12, 26, 18, 0).timestamp()
+
+        def make_fc(days_left, end_rem):
+            sc = Scenario(rate_per_hour=1.0, end_remaining_pct=end_rem, hours_left=days_left * 24.0, days_left=days_left)
+            return Forecast(
+                rate_all=1.0,
+                rate_wd=1.0,
+                remaining_all_h=100.0,
+                remaining_wd_h=72.0,
+                working_day=sc,
+                every_day=sc,
+                fallback_wd=False,
+            )
+
+        def eval_status(w_used, reset_days, runway_days, end_rem):
+            store = QuotaStore()
+            store.record_codex_success(UsageSnapshot(
+                fetched_at=now,
+                weekly=self._win(w_used, 10080, reset_days * 86400, now),
+                five_hour=self._win(10.0, 300, 3 * 3600, now),
+            ), now)
+            with patch("viewmodel.forecast", return_value=make_fc(runway_days, end_rem)):
+                vm = store.build_view_model(now=now)
+            return vm.pools[0].status, vm.advice
+
+        # runway=6.1d vs reset=6.5d (remain=78%, deficit=0.4d >= 0.25d) -> tight
+        st, adv = eval_status(22.0, 6.5, 6.1, -4.67)
+        self.assertEqual(st, "tight")
+        self.assertIn("当前节奏略紧", adv)
+
+        # runway=6.4d vs reset=6.5d (deficit=0.1d < 0.25d) -> ok
+        st, adv = eval_status(22.0, 6.5, 6.4, -1.0)
+        self.assertEqual(st, "ok")
+        self.assertIsNone(adv)
+
+        # runway=0.9d vs reset=2.0d (remain=30%, <= 1.0d) -> fast
+        st, _ = eval_status(70.0, 2.0, 0.9, -15.0)
+        self.assertEqual(st, "fast")
+
+        # runway=1.8d vs reset=4.0d (remain=30%, < reset * 0.5) -> fast
+        st, _ = eval_status(70.0, 4.0, 1.8, -20.0)
+        self.assertEqual(st, "fast")
+
+        # Focus priority: fast > tight > ok
+        store = QuotaStore()
+        store.record_codex_success(UsageSnapshot(
+            fetched_at=now,
+            weekly=self._win(22.0, 10080, 6.5 * 86400, now),   # tight
+            five_hour=self._win(10.0, 300, 3 * 3600, now),
+        ), now)
+        store.record_agy_success({
+            "gemini": PoolSnapshot(
+                pool_id="gemini", label="Gemini", fetched_at=now,
+                weekly=self._win(10.0, 10080, 5.0 * 86400, now),  # ok
+                five_hour=self._win(5.0, 300, 3 * 3600, now),
+            ),
+            "claude": PoolSnapshot(
+                pool_id="claude", label="Claude Opus", fetched_at=now,
+                weekly=self._win(88.0, 10080, 4.0 * 86400, now),  # fast (12% left < 15%)
+                five_hour=self._win(10.0, 300, 3 * 3600, now),
+            ),
+        }, now)
+        fc_map = {
+            22.0: make_fc(6.1, -4.67),   # tight
+            10.0: make_fc(25.0, 80.0),   # ok
+            88.0: make_fc(1.5, -20.0),   # fast
+        }
+        with patch("viewmodel.forecast", side_effect=lambda used, *a, **kw: fc_map[used]):
+            vm = store.build_view_model(now=now)
+        self.assertEqual(vm.focus.pool_id, "claude")
+        self.assertEqual(vm.focus.status, "fast")
+
+        # Focus priority without fast: tight > ok
+        store2 = QuotaStore()
+        store2.record_codex_success(UsageSnapshot(
+            fetched_at=now,
+            weekly=self._win(22.0, 10080, 6.5 * 86400, now),   # tight
+            five_hour=self._win(10.0, 300, 3 * 3600, now),
+        ), now)
+        store2.record_agy_success({
+            "gemini": PoolSnapshot(
+                pool_id="gemini", label="Gemini", fetched_at=now,
+                weekly=self._win(10.0, 10080, 5.0 * 86400, now),  # ok
+                five_hour=self._win(5.0, 300, 3 * 3600, now),
+            ),
+        }, now)
+        with patch("viewmodel.forecast", side_effect=lambda used, *a, **kw: fc_map[used]):
+            vm2 = store2.build_view_model(now=now)
+        self.assertEqual(vm2.focus.pool_id, "codex")
+        self.assertEqual(vm2.focus.status, "tight")
+        self.assertIn("可多用 Gemini", vm2.advice)
+
 
 if __name__ == "__main__":
     unittest.main()

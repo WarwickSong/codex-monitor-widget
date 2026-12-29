@@ -204,6 +204,58 @@ class TestWidgetUI(unittest.TestCase):
         self.assertEqual(img.pixelColor(1, 1).alpha(), 0)
         self.assertGreater(img.pixelColor(rw // 2, rh // 2).alpha(), 150)
 
+    def test_tight_status_renders_across_all_themes(self):
+        from unittest.mock import patch
+        from forecast import Forecast, Scenario
+
+        now = datetime.now().timestamp()
+        fc_tight = Forecast(
+            rate_all=1.0,
+            rate_wd=1.0,
+            remaining_all_h=156.0,
+            remaining_wd_h=108.0,
+            working_day=Scenario(rate_per_hour=1.0, end_remaining_pct=-2.0, hours_left=4.4 * 24.0, days_left=4.4),
+            every_day=Scenario(rate_per_hour=1.0, end_remaining_pct=-4.67, hours_left=6.1 * 24.0, days_left=6.1),
+            fallback_wd=False,
+        )
+        fc_ok = Forecast(
+            rate_all=0.2,
+            rate_wd=0.2,
+            remaining_all_h=144.0,
+            remaining_wd_h=108.0,
+            working_day=Scenario(rate_per_hour=0.2, end_remaining_pct=75.0, hours_left=14.0 * 24.0, days_left=14.0),
+            every_day=Scenario(rate_per_hour=0.2, end_remaining_pct=75.0, hours_left=20.0 * 24.0, days_left=20.0),
+            fallback_wd=False,
+        )
+        with patch("viewmodel.forecast", side_effect=lambda used, *a, **kw: fc_tight if used >= 20.0 else fc_ok):
+            self.w.submit_codex(UsageSnapshot(
+                fetched_at=now,
+                weekly=RateWindow(22.0, 10080, int(now + 6.5 * 86400)),
+                five_hour=RateWindow(10.0, 300, int(now + 2 * 3600)),
+            ))
+            self.w.submit_agy({
+                "gemini": PoolSnapshot(
+                    pool_id="gemini", label="Gemini", fetched_at=now,
+                    weekly=RateWindow(5.0, 10080, int(now + 6.0 * 86400)),
+                    five_hour=RateWindow(5.0, 300, int(now + 3 * 3600)),
+                ),
+                "claude": PoolSnapshot(
+                    pool_id="claude", label="Claude Opus", fetched_at=now,
+                    weekly=RateWindow(50.0, 10080, int(now + 3.7 * 86400)),
+                    five_hour=RateWindow(10.0, 300, int(now + 2 * 3600)),
+                ),
+            })
+            _APP.processEvents()
+        self.assertEqual(self.w.view_model.pools[0].status, "tight")
+        self.assertEqual(self.w.view_model.pools[1].status, "ok")
+        self.assertEqual(self.w.view_model.focus.status, "tight")
+        for tid in ("dark_glass", "clear_glass", "instrument"):
+            self.w.set_theme(tid)
+            self.assertFalse(self.w.grab().isNull())
+            self.w._expand()
+            _APP.processEvents()
+            self.assertFalse(self.w.popup.grab().isNull())
+
 
 if __name__ == "__main__":
     unittest.main()

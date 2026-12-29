@@ -76,7 +76,7 @@ class PoolView:
     pool_id: str
     label: str
     short_label: str
-    status: str                           # "burst" | "fast" | "ok" | "unavail"
+    status: str                           # "burst" | "fast" | "tight" | "ok" | "unavail"
     weekly_remain_pct: Optional[float]
     five_hour_remain_pct: Optional[float]
     reset_weekly_days: Optional[float]
@@ -267,7 +267,18 @@ class QuotaStore:
         if h_remain is not None and h_remain < 20.0:
             status = "burst"
         elif end_rem_pct is not None and end_rem_pct < 0.0:
-            status = "fast"
+            deficit = (reset_days - runway_days) if (reset_days is not None and runway_days is not None) else 0.0
+            is_critical = (
+                (runway_days is not None and runway_days <= 1.0)
+                or w_remain < 15.0
+                or (runway_days is not None and reset_days is not None and runway_days < reset_days * 0.5)
+            )
+            if is_critical:
+                status = "fast"
+            elif deficit >= 0.25 or runway_days is None:
+                status = "tight"
+            else:
+                status = "ok"
         else:
             status = "ok"
 
@@ -342,13 +353,18 @@ def _pick_focus(active: List[PoolView]) -> Optional[PoolView]:
     bursts = [p for p in active if p.status == "burst"]
     if bursts:
         return min(bursts, key=lambda p: p.five_hour_remain_pct if p.five_hour_remain_pct is not None else 100.0)
+
+    def deficit(p: PoolView) -> float:
+        r = p.runway_days if p.runway_days is not None else 0.0
+        rw = p.reset_weekly_days if p.reset_weekly_days is not None else 0.0
+        return r - rw
+
     fasts = [p for p in active if p.status == "fast"]
     if fasts:
-        def deficit(p: PoolView) -> float:
-            r = p.runway_days if p.runway_days is not None else 0.0
-            rw = p.reset_weekly_days if p.reset_weekly_days is not None else 0.0
-            return r - rw
         return min(fasts, key=deficit)
+    tights = [p for p in active if p.status == "tight"]
+    if tights:
+        return min(tights, key=deficit)
     return min(active, key=lambda p: p.weekly_remain_pct if p.weekly_remain_pct is not None else 100.0)
 
 
@@ -372,6 +388,9 @@ def _build_advice(active: List[PoolView], focus: PoolView) -> Optional[str]:
         return f"{head} · 可先用 {alt.short_label}" if alt else head
     if focus.status == "fast":
         head = "按现在的速度撑不到重置"
+        return f"{head} · 可多用 {alt.short_label}" if alt else head
+    if focus.status == "tight":
+        head = "当前节奏略紧"
         return f"{head} · 可多用 {alt.short_label}" if alt else head
     return None
 

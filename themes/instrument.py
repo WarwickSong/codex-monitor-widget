@@ -26,7 +26,7 @@ class InstrumentTheme(Theme):
     text_sub = "#6E6B65"
     text_faint = "#8A857C"
     accent_red = "#FF4F00"
-    accent_warn = "#FF4F00"
+    accent_warn = "#B86E00"
     pin_active = "#FF4F00"
     pin_inactive = "#6E6B65"
     divider_color = "#CFCBC2"
@@ -108,5 +108,9 @@ QMenu::indicator {
 }
 """
 
-    def icon_mono_color(self, alert: bool) -> Optional[QColor]:
-        return QColor("#FF4F00" if alert else "#161616")
+    def icon_mono_color(self, alert: bool, warn: bool = False) -> Optional[QColor]:
+        if alert:
+            return QColor("#FF4F00")
+        if warn:
+            return QColor("#B86E00")
+        return QColor("#161616")

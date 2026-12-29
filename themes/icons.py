@@ -182,6 +182,7 @@ def draw_dot_matrix(
 
     ink = QColor("#161616")
     orange = QColor("#FF4F00")
+    amber = QColor("#B86E00")
     muted = QColor("#9A958B")
     off_col = QColor("#CFCBC2")
 
@@ -189,7 +190,8 @@ def draw_dot_matrix(
         y = y0 + ri * (dot + row_gap)
         n = 0 if pv.weekly_remain_pct is None else int(round(max(0.0, min(100.0, pv.weekly_remain_pct)) / 10.0))
         alert = (not dim_all) and pv.status in ("burst", "fast")
-        col = orange if alert else (muted if dim_all else ink)
+        warn = (not dim_all) and pv.status == "tight"
+        col = orange if alert else (amber if warn else (muted if dim_all else ink))
         hollow = (not dim_all) and pv.status == "burst"
         for i in range(10):
             x = x0 + i * (dot + col_gap)
@@ -228,6 +230,7 @@ def draw_instrument_scale(
 
     ink = QColor("#9A958B") if dim_all else QColor("#161616")
     orange = QColor("#FF4F00")
+    amber = QColor("#B86E00")
     sub = QColor("#6E6B65")
     track = QColor("#DDD9D1")
     tick_col = QColor("#9A958B")
@@ -247,7 +250,10 @@ def draw_instrument_scale(
                 p.drawRect(QRectF(x0 + 0.5, y0 + 6.5, bar_w - 1.0, 5.0))
         else:
             p.setPen(Qt.NoPen)
-            fill = orange if (not dim_all and pool.status == "fast") else ink
+            fill = (
+                orange if (not dim_all and pool.status == "fast")
+                else (amber if (not dim_all and pool.status == "tight") else ink)
+            )
             p.setBrush(fill)
             p.drawRect(QRectF(x0, y0 + 6.0, bar_w, 6.0))
 
